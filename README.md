@@ -2,21 +2,19 @@
 
 用 `/proxy` 为 Pi 的每个模型服务商单独设置 HTTP、HTTPS 或 SOCKS5 代理。例如，让 ChatGPT 订阅账号走 SOCKS5，保留本地 Ollama 直连。菜单自动跟随设备语言，支持中文和英文。
 
-## 安装
-
-从 GitHub 安装已发布的 `v0.1.0` 版本。
-
-```sh
-pi install git:github.com/Zllf/pi-provider-proxy@v0.1.0
-```
-
-也可以在 npm 首次发布后通过包名安装。
+## 安装与更新
 
 ```sh
 pi install npm:@zllf/pi-provider-proxy
 ```
 
-在已打开的 Pi 会话中运行 `/reload`，然后输入 `/proxy`。要求 Node.js 22.19 或更高版本，已在 Pi 1.7.0 验证。
+已通过 npm 安装的用户可以单独更新此扩展。
+
+```sh
+pi update npm:@zllf/pi-provider-proxy
+```
+
+在已打开的 Pi 会话中运行 `/reload`，然后输入 `/proxy`。也可以用 `pi install git:github.com/Zllf/pi-provider-proxy@v0.1.1` 固定 GitHub 版本。要求 Node.js 22.19 或更高版本，已在 Pi 1.7.0 验证。
 
 ## 配置代理
 

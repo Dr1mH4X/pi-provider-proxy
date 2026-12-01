@@ -100,6 +100,20 @@ for (const scheme of ['socks5', 'socks5h']) {
   });
 }
 
+test('OAuth retries only a transient SOCKS handshake, before posting credentials', deadline, async t => {
+  const dst = await origin(t);
+  for (const deny of [false, true]) {
+    const proxy = await socksProxy(t, dst.port, { resetFirst: !deny, deny });
+    const via = createTransport(`socks5h://127.0.0.1:${proxy.port}`, { retrySocksHandshake: true });
+    t.after(() => via.close());
+    const call = via.fetch('http://provider.invalid/oauth/token', { method: 'POST', body: 'fixture' });
+    if (deny) await assert.rejects(call);
+    else assert.equal(await (await call).text(), 'origin');
+    assert.equal(proxy.connections, deny ? 1 : 2);
+    assert.equal(dst.requests.length, 1);
+  }
+});
+
 test('a proxy failure cannot fall back, and transports close independently', deadline, async t => {
   const dst = await origin(t);
   const url = `http://127.0.0.1:${dst.port}`;

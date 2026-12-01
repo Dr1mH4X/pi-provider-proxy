@@ -4,6 +4,10 @@ import { registerHooks } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { MessageChannel, parentPort, workerData } from 'node:worker_threads';
 import { createTransport } from './transport.js';
+import { deviceLanguage } from './i18n.js';
+import { oauthDiagnostics } from './oauth-diagnostics.js';
+
+const diagnostics = oauthDiagnostics(workerData.operation, deviceLanguage());
 
 const providerSpecifier = '@earendil-works/pi-ai/providers/openai-codex';
 const missingPeer = 'Scoped Codex OAuth requires a physical @earendil-works/pi-ai installation accessible from the extension or the Pi CLI';
@@ -37,6 +41,7 @@ async function prompt({ signal: promptSignal, ...prompt }) {
     parentPort.postMessage({ type: 'prompt', prompt, reply: port2 }, [port2]);
     const [answer] = await once(port1, 'message', { signal });
     if (answer.cancelled) throw new Error('Login cancelled');
+    if (prompt.type === 'select' && answer.value === 'browser') diagnostics.setStage('browser');
     return answer.value;
   } finally {
     // If Pi's callback listener wins, closing the port aborts the pending UI prompt.
@@ -47,12 +52,13 @@ async function prompt({ signal: promptSignal, ...prompt }) {
 async function run() {
   const { operation, route, input, signal } = workerData;
   const { openaiCodexProvider } = await import(resolveProvider(workerData.hostEntry));
-  const transport = createTransport(route);
+  const transport = createTransport(route, { retrySocksHandshake: true });
   try {
     // Pi 1.7.0's Codex OAuth uses global fetch for every token/device request.
     // This worker is private to the operation, including its global object.
-    globalThis.fetch = transport.fetch;
+    globalThis.fetch = diagnostics.observe(transport.fetch);
     const oauth = openaiCodexProvider().auth.oauth;
+    diagnostics.setStage(operation === 'refresh' ? 'refresh' : 'method');
     if (operation === 'refresh') return await oauth.refresh(input, signal);
     const notify = event => parentPort.postMessage({ type: 'notify', event });
     return await oauth.login({ prompt, notify, signal }, input);
@@ -61,18 +67,9 @@ async function run() {
   }
 }
 
-function publicError(error) {
-  // Some native errors include entire token responses. Keep known diagnostics and HTTP status.
-  const message = error instanceof Error ? error.message : '';
-  if (message === missingPeer) return message;
-  if (['Login cancelled', 'State mismatch', 'Missing authorization code', 'Failed to extract accountId from token', 'Device flow timed out'].includes(message)) return message;
-  const status = message.match(/^OpenAI Codex (?:token (?:exchange|refresh) failed \((\d{3})\)|device (?:code request|auth) failed with status (\d{3}))/);
-  if (status) return `Codex OAuth ${workerData.operation} failed (HTTP ${status[1] ?? status[2]})`;
-  return `Codex OAuth ${workerData.operation} failed`;
-}
-
 try {
   parentPort.postMessage({ type: 'result', credential: await run() });
 } catch (error) {
-  parentPort.postMessage({ type: 'error', message: publicError(error) });
+  const message = error?.message === missingPeer ? missingPeer : diagnostics.error(error);
+  parentPort.postMessage({ type: 'error', message });
 }

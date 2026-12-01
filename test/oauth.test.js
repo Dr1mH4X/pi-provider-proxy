@@ -40,7 +40,7 @@ async function fixture(t, handler, { managed = false } = {}) {
     const provider = import.meta.resolve('@earendil-works/pi-ai/providers/openai-codex');
     await symlink(new URL('../../', provider), join(peerDir, 'pi-ai'), 'dir');
   }
-  await Promise.all(['oauth.js', 'oauth-worker.js'].map(name => copyFile(new URL(`../src/${name}`, import.meta.url), join(dir, name))));
+  await Promise.all(['oauth.js', 'oauth-worker.js', 'oauth-diagnostics.js', 'i18n.js'].map(name => copyFile(new URL(`../src/${name}`, import.meta.url), join(dir, name))));
   await writeFile(join(dir, 'package.json'), '{"type":"module"}');
   await writeFile(join(dir, 'transport.js'), `
     const originalFetch = globalThis.fetch;
@@ -183,11 +183,19 @@ test('production transport sends a scoped refresh through the configured CONNECT
   t.after(() => new Promise(resolve => proxy.close(resolve)));
   const route = `http://127.0.0.1:${proxy.address().port}`;
   const auth = wrapCodexAuth(openaiCodexProvider().auth, () => route);
-  await assert.rejects(auth.oauth.refresh({ type: 'oauth', refresh: 'fake' }, t.signal), /Codex OAuth refresh failed/);
+  await assert.rejects(auth.oauth.refresh({ type: 'oauth', refresh: 'fake' }, t.signal), /HTTP CONNECT 403/);
   assert.deepEqual(targets, ['auth.openai.com:443']);
 });
 
 test('token endpoint errors retain HTTP status and omit the response body', { timeout: 15000 }, async t => {
-  const { oauth } = await fixture(t, (_url, res) => { res.statusCode = 400; return { access_token: 'private-test-value' }; });
-  await assert.rejects(oauth('direct').refresh({ refresh: 'fake' }, t.signal), { message: 'Codex OAuth refresh failed (HTTP 400)' });
+  const { oauth } = await fixture(t, (_url, res) => { res.statusCode = 400; return { error: 'invalid_grant', details: 'private-test-value' }; });
+  await assert.rejects(oauth('direct').refresh({ refresh: 'fake' }, t.signal), e => /HTTP 400, invalid_grant/.test(e.message) && !e.message.includes('private-test-value'));
+});
+
+test('device code unavailable and malformed success responses retain the failing stage', async t => {
+  for (const status of [404, 200]) {
+    const { oauth } = await fixture(t, (_url, res) => { res.statusCode = status; return { unexpected: 'private-test-value' }; });
+    await assert.rejects(oauth('direct').login({ signal: t.signal, prompt: async () => 'device_code', notify() {} }), e =>
+      /requesting device code|申请设备码/.test(e.message) && e.message.includes(`HTTP ${status}`) && !e.message.includes('private-test-value'));
+  }
 });

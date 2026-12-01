@@ -31,7 +31,17 @@ export function validateProxyUrl(value) {
   }
 }
 
-function socksAgent(url) {
+function socksFailure(error) {
+  // SocksClientError also holds the plaintext proxy credentials. Copy only a code.
+  const msg = error?.message ?? '';
+  let code = 'SOCKS_CONNECT';
+  if (msg === 'Proxy connection timed out' || /\bETIMEDOUT\b/.test(msg)) code = 'SOCKS_TIMEOUT';
+  else if (msg === 'Socket closed' || /\bECONNRESET\b/.test(msg)) code = 'SOCKS_RESET';
+  else if (/Authentication failed|authentication type/i.test(msg)) code = 'SOCKS_AUTH';
+  return Object.assign(new Error('SOCKS proxy connection failed.'), { code });
+}
+
+function socksAgent(url, retryHandshake) {
   const proxy = {
     type: 5,
     host: url.hostname.replace(/^\[|\]$/g, ''),
@@ -45,16 +55,19 @@ function socksAgent(url) {
     let host = hostname;
     if (url.protocol === 'socks5:' && !isIP(host)) host = (await lookup(host)).address;
     if (Buffer.byteLength(host) > 255) throw new Error('SOCKS destination name is too long.');
-    try {
-      const secured = protocol === 'https:';
-      const { socket } = await SocksClient.createConnection({
-        command: 'connect', proxy, destination: { host, port: Number(port || (secured ? 443 : 80)) },
-        timeout: 10_000, set_tcp_nodelay: true,
-      });
-      return socket;
-    } catch {
-      // SocksClientError carries its options, which include the proxy credentials.
-      throw new Error('SOCKS proxy connection failed.');
+    const secured = protocol === 'https:';
+    const options = {
+      command: 'connect', proxy, destination: { host, port: Number(port || (secured ? 443 : 80)) },
+      timeout: 10_000, set_tcp_nodelay: true,
+    };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return (await SocksClient.createConnection(options)).socket;
+      } catch (error) {
+        const failure = socksFailure(error);
+        // Only establish a tunnel again. No OAuth POST has been sent at this point.
+        if (!retryHandshake || attempt > 0 || !['SOCKS_TIMEOUT', 'SOCKS_RESET'].includes(failure.code)) throw failure;
+      }
     }
   }
 
@@ -69,10 +82,10 @@ function socksAgent(url) {
   });
 }
 
-function dispatcherFor(route) {
+function dispatcherFor(route, retryHandshake) {
   if (route === 'direct') return new Agent({ connect: { rejectUnauthorized: true } });
   const url = new URL(validateProxyUrl(route));
-  if (url.protocol.startsWith('socks')) return socksAgent(url);
+  if (url.protocol.startsWith('socks')) return socksAgent(url, retryHandshake);
 
   let token;
   if (url.username || url.password) {
@@ -91,8 +104,8 @@ function dispatcherFor(route) {
 }
 
 /** Owns one dispatcher. Call close() on retirement to terminate outstanding requests. */
-export function createTransport(route) {
-  const dispatcher = dispatcherFor(route);
+export function createTransport(route, { retrySocksHandshake = false } = {}) {
+  const dispatcher = dispatcherFor(route, retrySocksHandshake);
   let closing;
   return {
     async fetch(input, init) {

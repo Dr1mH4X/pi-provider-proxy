@@ -84,9 +84,12 @@ async function socksHandshake(socket, auth) {
   return { type, host, port, username, password };
 }
 
-export async function socksProxy(t, targetPort, { auth = false, deny = false } = {}) {
+export async function socksProxy(t, targetPort, { auth = false, deny = false, resetFirst = false } = {}) {
   const requests = [];
+  let connections = 0;
   const server = net.createServer(client => {
+    connections++;
+    if (resetFirst && connections === 1) return client.destroy();
     socksHandshake(client, auth).then(request => {
       requests.push(request);
       const reply = Buffer.from([5, deny ? 5 : 0, 0, 1, 127, 0, 0, 1, 0, 0]);
@@ -94,5 +97,5 @@ export async function socksProxy(t, targetPort, { auth = false, deny = false } =
       forward(client, targetPort, () => client.write(reply));
     }).catch(() => client.destroy());
   });
-  return { port: await listen(t, server), requests };
+  return { port: await listen(t, server), requests, get connections() { return connections; } };
 }
