@@ -66,7 +66,7 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
     if (loadError) throw loadError;
     return store;
   };
-  const installed = new Set();
+  const registrations = new Map();
   const modelRoutes = createModelRoutes(id => checked().route(id));
   const blocked = new Set();
   const sessionNetwork = createSessionNetwork();
@@ -90,26 +90,31 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
   }
   function block(id, error) {
     if (blocked.has(id)) return;
-    pi.registerProvider(blockedProvider(id, builtins.find(p => p.id === id), error));
+    const provider = blockedProvider(id, builtins.find(p => p.id === id), error);
+    pi.registerProvider(provider);
+    registrations.set(id, provider);
     modelRoutes.retire(id);
     blocked.add(id);
   }
   function activate(id) {
-    if (installed.has(id)) return;
+    if (registrations.has(id)) return;
     const { native, api } = catalog.get(id);
     const route = () => checked().route(id);
     if (native) {
-      pi.registerProvider({
+      const provider = {
         ...native,
         auth: id === 'openai-codex' ? wrapCodexAuth(native.auth, route) : native.auth,
         stream: modelRoutes.wrap(id, native.stream),
         streamSimple: modelRoutes.wrap(id, native.streamSimple),
-      });
+      };
+      pi.registerProvider(provider);
+      registrations.set(id, provider);
     } else {
       // Omit the model list so Pi retains its models.json catalog and auth.
-      pi.registerProvider(id, { api, streamSimple: modelRoutes.wrap(id, getApiProvider(api).streamSimple) });
+      const streamSimple = modelRoutes.wrap(id, getApiProvider(api).streamSimple);
+      pi.registerProvider(id, { api, streamSimple });
+      registrations.set(id, streamSimple);
     }
-    installed.add(id);
   }
   for (const id of loadError ? catalog.keys() : Object.keys(store.read().bindings)) {
     if (loadError || !catalog.has(id)) block(id, loadError ?? problem('STALE_BINDING'));
@@ -118,10 +123,10 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
   // /model can refresh models.json without reloading extensions. Check Pi's
   // effective chat models both on selection and before dispatching a new turn.
   function checkLiveBindings(ctx) {
-    if (!installed.size || !store) return;
+    if (!registrations.size || !store) return;
     const bindings = store.read().bindings;
     const models = ctx.modelRegistry.getAll();
-    for (const id of installed) {
+    for (const id of registrations.keys()) {
       if (!Object.hasOwn(bindings, id) || blocked.has(id)) continue;
       const { native, api } = catalog.get(id);
       const accepted = new Set(native ? native.getModels().map(model => model.api) : [api]);
@@ -148,13 +153,23 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
   }
   pi.on('model_select', prepareModel);
   pi.on('before_agent_start', (_event, ctx) => selectProvider(ctx.model?.provider, ctx));
-  pi.on('session_shutdown', () => {
+  pi.on('session_shutdown', (_event, ctx) => {
     releaseEarlyListener?.();
     releaseEarlyListener = undefined;
     activeProvider = undefined;
     modelRoutes.dispose();
     sessionNetwork.dispose();
     sessionHttp.dispose();
+    // Pi keeps its model runtime across /reload, including providers that the
+    // new extension instance may no longer register.
+    const { modelRegistry } = ctx;
+    for (const [id, registration] of registrations) {
+      const current = typeof registration === 'function'
+        ? modelRegistry.getRegisteredProviderConfig(id)?.streamSimple
+        : modelRegistry.getRegisteredNativeProvider(id);
+      if (current === registration) pi.unregisterProvider(id);
+    }
+    registrations.clear();
   });
   pi.on('session_start', (event, ctx) => {
     prepareModel(event, ctx);
@@ -178,7 +193,7 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
       for (const id of blocked) {
         if (Object.hasOwn(next.bindings, id)) continue;
         pi.unregisterProvider(id);
-        installed.delete(id);
+        registrations.delete(id);
         blocked.delete(id);
       }
       configureEarlyListener();

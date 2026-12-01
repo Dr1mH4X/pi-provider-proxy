@@ -14,7 +14,7 @@ pi install npm:@zllf/pi-provider-proxy
 pi update npm:@zllf/pi-provider-proxy
 ```
 
-在已打开的 Pi 会话中运行 `/reload`，然后输入 `/proxy`。也可以用 `pi install git:github.com/Zllf/pi-provider-proxy@v0.2.3` 固定 GitHub 版本。要求 Node.js 22.19 或更高版本，已在 Pi 1.7.0 验证。
+在已打开的 Pi 会话中运行 `/reload`，然后输入 `/proxy`。也可以用 `pi install git:github.com/Zllf/pi-provider-proxy@v0.2.4` 固定 GitHub 版本。要求 Node.js 22.19 或更高版本，已在 Pi 1.7.0 验证。
 
 ## 配置代理
 

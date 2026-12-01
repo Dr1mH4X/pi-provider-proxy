@@ -15,9 +15,9 @@ except ImportError:
     sys.exit(77)
 
 
-def expect(fd, marker, deadline):
+def expect(fd, marker, deadline, failure=None):
     output = b""
-    while marker not in output:
+    while marker not in output and (failure is None or failure not in output):
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
             break
@@ -63,6 +63,10 @@ def main():
         expect(fd, b"probe finished idle", deadline)
         os.write(fd, b"/observe command\r")
         expect(fd, b"probe finished command", deadline)
+        os.write(fd, b"/clear-binding\r")
+        expect(fd, b"Reloaded keybindings", deadline)
+        os.write(fd, b"/check-unbound-model\r")
+        expect(fd, b"unbound model replied", deadline, failure=b"unbound model failed")
     finally:
         os.close(fd)
         # Reap the PTY session, including children, even on a failed expectation.
