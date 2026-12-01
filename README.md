@@ -4,8 +4,16 @@
 
 ## 安装
 
+从 GitHub 安装已发布的 `v0.1.0` 版本。
+
 ```sh
 pi install git:github.com/Zllf/pi-provider-proxy@v0.1.0
+```
+
+也可以在 npm 首次发布后通过包名安装。
+
+```sh
+pi install npm:@zllf/pi-provider-proxy
 ```
 
 在已打开的 Pi 会话中运行 `/reload`，然后输入 `/proxy`。要求 Node.js 22.19 或更高版本，已在 Pi 1.7.0 验证。

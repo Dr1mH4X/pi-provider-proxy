@@ -1,8 +1,10 @@
 {
-  "name": "pi-provider-proxy",
+  "name": "@zllf/pi-provider-proxy",
   "version": "0.1.0",
   "description": "Per-provider HTTP and SOCKS routes for the Pi terminal",
   "type": "module",
+  "repository": {"type": "git", "url": "git+https://github.com/Zllf/pi-provider-proxy.git"},
+  "publishConfig": {"access": "public", "registry": "https://registry.npmjs.org/"},
   "keywords": ["pi-package", "pi-extension", "proxy", "socks5"],
   "engines": {"node": ">=22.19.0"},
   "files": ["src", "README.md"],
