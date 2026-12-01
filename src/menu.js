@@ -168,7 +168,7 @@ export function registerMenu(pi, services, detect = deviceLanguage) {
           }
         }
         if (ids.length > 1) entries.push(['provider', text.chooseProvider]);
-        entries.push(['profiles', text.profiles]);
+        entries.push(['profiles', text.profiles], ['scope', config.followModel ? text.sessionFollow : text.sessionOnly]);
         const action = await choose(ui, title, entries);
         if (!action) return;
         if (action === 'test') {
@@ -182,7 +182,11 @@ export function registerMenu(pi, services, detect = deviceLanguage) {
         }
         let next;
         try {
-          next = action === 'bind' ? await pickRoute(ui, text, config, provider, blocked) : await manageProfiles(ctx, text, config);
+          if (action === 'scope') {
+            next = { ...config, followModel: !config.followModel };
+          } else {
+            next = action === 'bind' ? await pickRoute(ui, text, config, provider, blocked) : await manageProfiles(ctx, text, config);
+          }
         } catch (error) {
           if (!(error instanceof SecureInputUnavailable)) throw error;
           ui.notify(text.secureInputUnavailable, 'error');

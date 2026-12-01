@@ -32,6 +32,7 @@ export function deviceLanguage() {
 
 const en = {
   title: 'Provider proxy', provider: 'Provider', none: 'None available', active: 'active model',
+  sessionOnly: 'Pi network follows active model: off', sessionFollow: 'Pi network follows active model: on',
   chooseProvider: 'Select provider', bind: 'Change provider route', test: 'Test route',
   inherit: 'Inherit (Pi default)', direct: 'Direct (bypass proxy)', profile: 'Profile',
   codex: 'Codex uses SSE on managed routes.',
@@ -64,6 +65,7 @@ const en = {
 
 const zh = {
   title: '服务商代理', provider: '服务商', none: '无可用服务商', active: '当前模型',
+  sessionOnly: 'Pi 网络跟随当前模型：关', sessionFollow: 'Pi 网络跟随当前模型：开',
   chooseProvider: '选择服务商', bind: '更改服务商路由', test: '测试路由',
   inherit: '继承（Pi 默认设置）', direct: '直连（绕过代理）', profile: '配置',
   codex: 'Codex 在指定路由时使用 SSE。',

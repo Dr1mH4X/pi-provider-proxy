@@ -6,6 +6,8 @@ import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { openConfig, problem } from './config.js';
 import { registerMenu } from './menu.js';
 import { wrapCodexAuth } from './oauth.js';
+import { createSessionNetwork } from './session-network.js';
+import { createSessionHttp } from './session-http.js';
 import { probeEndpoint, routedStream } from './routing.js';
 
 const nativeIds = new Set(['openai-codex', 'anthropic', 'openai', 'deepseek', 'openrouter']);
@@ -65,6 +67,25 @@ export default function providerProxy(pi) {
   };
   const installed = new Set();
   const blocked = new Set();
+  const sessionNetwork = createSessionNetwork();
+  const sessionHttp = createSessionHttp();
+  let activeProvider;
+  function applySessionRoute() {
+    let route;
+    if (activeProvider && store?.read().followModel) {
+      try {
+        if (blocked.has(activeProvider)) throw problem('STALE_BINDING');
+        route = store.route(activeProvider);
+      } catch (error) { route = error; }
+    }
+    sessionNetwork.set(route);
+    sessionHttp.set(route);
+  }
+  function selectProvider(id, ctx) {
+    activeProvider = id;
+    checkLiveBindings(ctx);
+    applySessionRoute();
+  }
   function block(id, error) {
     if (blocked.has(id)) return;
     pi.registerProvider(blockedProvider(id, builtins.find(p => p.id === id), error));
@@ -107,10 +128,15 @@ export default function providerProxy(pi) {
       }
     }
   }
-  pi.on('model_select', (_event, ctx) => checkLiveBindings(ctx));
-  pi.on('before_agent_start', (_event, ctx) => checkLiveBindings(ctx));
+  pi.on('model_select', (event, ctx) => selectProvider(event.model?.provider, ctx));
+  pi.on('before_agent_start', (_event, ctx) => selectProvider(ctx.model?.provider, ctx));
+  pi.on('session_shutdown', () => {
+    activeProvider = undefined;
+    sessionNetwork.dispose();
+    sessionHttp.dispose();
+  });
   pi.on('session_start', (_event, ctx) => {
-    checkLiveBindings(ctx);
+    selectProvider(ctx.model?.provider, ctx);
     if (loadError) ctx.ui.notify(loadError.message, 'error');
     else if (blocked.size) ctx.ui.notify(`${[...blocked].join(', ')} — ${problem('STALE_BINDING').message}`, 'warning');
   });
@@ -133,9 +159,10 @@ export default function providerProxy(pi) {
         installed.delete(id);
         blocked.delete(id);
       }
+      applySessionRoute();
     },
     providers: ctx => {
-      checkLiveBindings(ctx);
+      selectProvider(ctx.model?.provider, ctx);
       return [...new Set([...catalog.keys(), ...blocked])];
     },
     isBlocked: id => blocked.has(id),

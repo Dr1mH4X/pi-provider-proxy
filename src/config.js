@@ -26,7 +26,8 @@ export function validProfileName(name) {
 }
 
 export function validateConfig(config, isSupported = () => true) {
-  if (!isRecord(config) || !isRecord(config.profiles) || !isRecord(config.bindings)) throw problem('CONFIG_INVALID');
+  if (!isRecord(config) || !isRecord(config.profiles) || !isRecord(config.bindings) ||
+      (Object.hasOwn(config, 'followModel') && typeof config.followModel !== 'boolean')) throw problem('CONFIG_INVALID');
   for (const [name, source] of Object.entries(config.profiles)) {
     if (!validProfileName(name)) throw problem('INVALID_NAME');
     if (typeof source !== 'string') throw problem('INVALID_URL');
@@ -36,7 +37,7 @@ export function validateConfig(config, isSupported = () => true) {
     if (!isSupported(id)) throw problem('UNKNOWN_PROVIDER');
     if (typeof name !== 'string' || (name !== 'direct' && !Object.hasOwn(config.profiles, name))) throw problem('UNKNOWN_PROFILE');
   }
-  return { profiles: { ...config.profiles }, bindings: { ...config.bindings } };
+  return { profiles: { ...config.profiles }, bindings: { ...config.bindings }, ...(config.followModel && { followModel: true }) };
 }
 
 export function routeFor(config, provider, env = process.env) {

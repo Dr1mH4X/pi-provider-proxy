@@ -52,6 +52,15 @@ test('unavailable providers retain bindings across unrelated edits until explici
   assert.throws(() => store.save(original), { code: 'UNKNOWN_PROVIDER' });
 });
 
+test('old configuration stays provider-only; followModel is a strict opt-in', () => {
+  assert.deepEqual(validateConfig(settings, supported), settings);
+  assert.deepEqual(validateConfig({ ...settings, followModel: false }, supported), settings);
+  assert.equal(validateConfig({ ...settings, followModel: true }, supported).followModel, true);
+  for (const invalid of ['false', 'true', 1, null]) {
+    assert.throws(() => validateConfig({ ...settings, followModel: invalid }, supported), { code: 'CONFIG_INVALID' });
+  }
+});
+
 test('credential and reference validation never echoes proxy secrets', () => {
   const bad = { profiles: { bad: 'http://me:sensitive%XX@localhost:8080' }, bindings: {} };
   assert.throws(() => validateConfig(bad, supported), e => e.code === 'INVALID_URL' && !e.message.includes('sensitive'));

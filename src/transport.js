@@ -82,7 +82,7 @@ function socksAgent(url, retryHandshake) {
   });
 }
 
-function dispatcherFor(route, retryHandshake) {
+export function createRouteDispatcher(route, retryHandshake = false) {
   if (route === 'direct') return new Agent({ connect: { rejectUnauthorized: true } });
   const url = new URL(validateProxyUrl(route));
   if (url.protocol.startsWith('socks')) return socksAgent(url, retryHandshake);
@@ -105,7 +105,7 @@ function dispatcherFor(route, retryHandshake) {
 
 /** Owns one dispatcher. Call close() on retirement to terminate outstanding requests. */
 export function createTransport(route, { retrySocksHandshake = false } = {}) {
-  const dispatcher = dispatcherFor(route, retrySocksHandshake);
+  const dispatcher = createRouteDispatcher(route, retrySocksHandshake);
   let closing;
   return {
     async fetch(input, init) {

@@ -219,7 +219,7 @@ test('release a blocked binding and refresh the provider list', async () => {
   } });
   assert.ok(text.blockedRoute);
   assert.ok(dialogs[1].includes(`retired — ${text.blockedRoute}`));
-  assert.deepEqual(dialogs[2].slice(1), [bind, text.chooseProvider, profiles]);
+  assert.deepEqual(dialogs[2].slice(1), [bind, text.chooseProvider, profiles, text.sessionOnly]);
   assert.ok(dialogs[2][0].includes(text.blockedRoute));
   assert.deepEqual(dialogs[3].slice(1), [text.inherit]);
   assert.match(dialogs[4][0], /openai-codex/);
@@ -262,10 +262,19 @@ test('a concurrent config change during a dialog requires a fresh selection', as
   assert.match(notices[0][0], /changed/);
 });
 
+test('the process network can follow and release the selected model from the bilingual menu', async () => {
+  for (const lang of ['zh', 'en']) {
+    const text = messages(lang);
+    const { saves } = await run([text.sessionOnly, text.sessionFollow], { lang, config: shared });
+    assert.deepEqual(saves.map(config => config.followModel), [true, false]);
+    assert.deepEqual(saves[1].bindings, shared.bindings);
+  }
+});
+
 test('no providers still allows profile management; headless command does no IO', async () => {
   const { dialogs } = await run([], { services: { providers: () => [] } });
   assert.match(dialogs[0][0], /None available/);
-  assert.deepEqual(dialogs[0].slice(1), [profiles]);
+  assert.deepEqual(dialogs[0].slice(1), [profiles, messages('en').sessionOnly]);
   let handler;
   registerMenu({ registerCommand(_id, spec) { handler = spec.handler; } }, {}, () => 'zh');
   await handler('', { hasUI: false });
