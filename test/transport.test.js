@@ -1,0 +1,176 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { inspect, promisify } from 'node:util';
+import { createTransport, validateProxyUrl } from '../src/transport.js';
+import { connectProxy, listen, socksProxy } from './fixtures/transport/servers.js';
+
+const transportModule = new URL('../src/transport.js', import.meta.url).href;
+const cert = new URL('./fixtures/transport/localhost-cert.pem', import.meta.url);
+const key = new URL('./fixtures/transport/localhost-key.pem', import.meta.url);
+const deadline = { timeout: 15_000 };
+
+function transport(t, route) {
+  const result = createTransport(route);
+  t.after(() => result.close());
+  return result;
+}
+
+async function origin(t, tls) {
+  const requests = [];
+  const handle = async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push({ url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() });
+    res.end('origin');
+  };
+  const server = tls ? https.createServer(tls, handle) : http.createServer(handle);
+  return { port: await listen(t, server), requests };
+}
+
+// Process-scoped proxy/CA settings exercise Node's startup behavior without mutating the test runner.
+async function childFetch(route, url, env) {
+  const script = `import { createTransport } from ${JSON.stringify(transportModule)};
+    const t = createTransport(process.argv[1]);
+    try { console.log(await (await t.fetch(process.argv[2])).text()); }
+    finally { await t.close(); }`;
+  const { stdout } = await promisify(execFile)(process.execPath,
+    ['--input-type=module', '-e', script, route, url], { env: { ...process.env, ...env }, timeout: 5000 });
+  return stdout.trim();
+}
+
+test('validate endpoint authorities and redact malformed input', () => {
+  assert.equal(validateProxyUrl('HTTPS://LOCALHOST:443/'), 'https://localhost/');
+  assert.equal(validateProxyUrl(new URL('socks5://[::1]')), 'socks5://[::1]');
+  for (const bad of [undefined, 'direct', 'ftp://localhost', 'http:/localhost', 'http://',
+    'http://localhost?', 'http://localhost#', 'http://localhost/a/..', 'http://localhost\\evil',
+    'http://localhost:0', 'http://localhost:99999', 'http://fake:p%XX@host', 'http://host\n',
+    `socks5://user:${'a'.repeat(256)}@localhost`, 'https://synthetic-secret@host:bad']) {
+    assert.throws(() => validateProxyUrl(bad), err => {
+      assert.ok(err instanceof TypeError);
+      assert.match(err.message, /Invalid proxy URL/);
+      assert.doesNotMatch(inspect(err), /synthetic-secret|p%XX/);
+      return true;
+    });
+  }
+});
+
+test('HTTP CONNECT isolates proxy credentials from the native Request and origin', deadline, async t => {
+  const dst = await origin(t);
+  const proxy = await connectProxy(t, dst.port);
+  const via = transport(t, `http://fixture:p%40ss@127.0.0.1:${proxy.port}`);
+  const request = new Request(`http://provider.invalid:${dst.port}/v1`, {
+    method: 'POST', headers: { authorization: 'Bearer origin-fixture' }, body: 'payload',
+  });
+  assert.equal(await (await via.fetch(request)).text(), 'origin');
+  assert.equal(proxy.requests[0].authority, `provider.invalid:${dst.port}`);
+  assert.equal(proxy.requests[0].headers['proxy-authorization'], `Basic ${Buffer.from('fixture:p@ss').toString('base64')}`);
+  assert.equal(proxy.requests[0].headers.authorization, undefined);
+  assert.equal(dst.requests[0].headers['proxy-authorization'], undefined);
+  assert.equal(dst.requests[0].headers.authorization, 'Bearer origin-fixture');
+  assert.equal(dst.requests[0].body, 'payload');
+  assert.equal(dst.requests[0].url, '/v1');
+});
+
+for (const scheme of ['socks5', 'socks5h']) {
+  test(`${scheme} sends the correct destination address type and proxy credentials`, deadline, async t => {
+    const dst = await origin(t);
+    const proxy = await socksProxy(t, dst.port, { auth: true });
+    const via = transport(t, `${scheme}://f%40ke:p%3Ass@127.0.0.1:${proxy.port}`);
+    const host = scheme === 'socks5' ? 'localhost' : 'remote-dns-only.invalid';
+    assert.equal(await (await via.fetch(`http://${host}:${dst.port}/test`)).text(), 'origin');
+    const req = proxy.requests[0];
+    assert.equal(req.port, dst.port);
+    if (scheme === 'socks5h') {
+      assert.equal(req.type, 3);
+      assert.equal(req.host, host);
+    } else {
+      assert.ok(req.type === 1 || req.type === 4);
+      assert.ok(['127.0.0.1', '00000000000000000000000000000001'].includes(req.host));
+    }
+    assert.equal(req.username, 'f@ke');
+    assert.equal(req.password, 'p:ss');
+    assert.equal(dst.requests[0].headers['proxy-authorization'], undefined);
+    assert.equal(dst.requests[0].headers.host, `${host}:${dst.port}`);
+  });
+}
+
+test('a proxy failure cannot fall back, and transports close independently', deadline, async t => {
+  const dst = await origin(t);
+  const url = `http://127.0.0.1:${dst.port}`;
+  const direct = transport(t, 'direct');
+  const http = await connectProxy(t, dst.port, { deny: true });
+  const socks = await socksProxy(t, dst.port, { deny: true, auth: true });
+  for (const [scheme, proxy] of [['http', http], ['socks5', socks]]) {
+    const via = transport(t, `${scheme}://fixture:synthetic-secret@127.0.0.1:${proxy.port}`);
+    await assert.rejects(via.fetch(url), err => {
+      assert.doesNotMatch(inspect(err, { depth: 10 }), /synthetic-secret/);
+      return true;
+    });
+    assert.equal(proxy.requests.length, 1);
+    assert.equal(dst.requests.length, 0);
+    await via.close();
+    await assert.rejects(via.fetch(url), /closed/);
+  }
+  assert.equal(await (await direct.fetch(url)).text(), 'origin');
+  assert.equal(dst.requests.length, 1);
+  await assert.rejects(direct.fetch(url, { headers: { 'Proxy-Authorization': 'fake' } }), /proxy credentials/);
+  assert.equal(dst.requests.length, 1);
+});
+
+test('direct bypasses environment proxy settings and proxy routes ignore NO_PROXY', deadline, async t => {
+  const dst = await origin(t);
+  const proxy = await connectProxy(t, dst.port);
+  const envProxy = await connectProxy(t, dst.port, { deny: true });
+  const envUrl = `http://127.0.0.1:${envProxy.port}`;
+  const env = { NODE_USE_ENV_PROXY: '1', HTTP_PROXY: envUrl, http_proxy: envUrl,
+    HTTPS_PROXY: envUrl, https_proxy: envUrl, ALL_PROXY: envUrl, all_proxy: envUrl, NO_PROXY: '', no_proxy: '' };
+  const url = `http://127.0.0.1:${dst.port}`;
+  assert.equal(await childFetch('direct', url, env), 'origin');
+  assert.equal(await childFetch(`http://127.0.0.1:${proxy.port}`, url, { ...env, NO_PROXY: '*', no_proxy: '*' }), 'origin');
+  assert.equal(envProxy.requests.length, 0);
+  assert.equal(proxy.requests.length, 1);
+});
+
+test('verify the TLS identity of the HTTPS proxy and the tunneled origin', deadline, async t => {
+  const tls = { cert: await readFile(cert), key: await readFile(key) };
+  const dst = await origin(t, tls);
+  const proxy = await connectProxy(t, dst.port, { tls });
+  const socks = await socksProxy(t, dst.port);
+  const env = { NODE_EXTRA_CA_CERTS: fileURLToPath(cert) };
+  const route = `https://localhost:${proxy.port}`;
+  const target = `https://localhost:${dst.port}`;
+  assert.equal(await childFetch(route, target, env), 'origin');
+  await assert.rejects(childFetch(`https://127.0.0.1:${proxy.port}`, target, env), /CERT_ALTNAME_INVALID/);
+  assert.equal(proxy.requests.length, 1);
+  await assert.rejects(childFetch(route, `https://wrong-name.invalid:${dst.port}`, env), /CERT_ALTNAME_INVALID/);
+  for (const scheme of ['socks5', 'socks5h']) {
+    const via = `${scheme}://127.0.0.1:${socks.port}`;
+    assert.equal(await childFetch(via, target, env), 'origin');
+    await assert.rejects(childFetch(via, `https://127.0.0.1:${dst.port}`, env), /CERT_ALTNAME_INVALID/);
+  }
+  assert.equal(dst.requests.length, 3);
+});
+
+test('abort a streamed response through a SOCKS tunnel', deadline, async t => {
+  let disconnect;
+  const server = http.createServer((req, res) => {
+    disconnect = once(res, 'close');
+    res.write('first');
+  });
+  const port = await listen(t, server);
+  const proxy = await socksProxy(t, port);
+  const via = transport(t, `socks5h://127.0.0.1:${proxy.port}`);
+  const ctrl = new AbortController();
+  const response = await via.fetch(`http://test.invalid:${port}`, { signal: ctrl.signal });
+  const reader = response.body.getReader();
+  assert.equal(new TextDecoder().decode((await reader.read()).value), 'first');
+  ctrl.abort();
+  await assert.rejects(reader.read(), { name: 'AbortError' });
+  await disconnect;
+});
