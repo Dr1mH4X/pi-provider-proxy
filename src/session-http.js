@@ -5,7 +5,7 @@ import { isIP } from 'node:net';
 import { buildConnector, Client } from 'undici';
 import { SocksClient } from 'socks';
 import { isLoopbackHost } from './local-target.js';
-import { validateProxyUrl } from './transport.js';
+import { SOCKS_HANDSHAKE_TIMEOUT_MS, validateProxyUrl } from './transport.js';
 
 const handshakeTimeout = 10_000;
 
@@ -49,7 +49,7 @@ function socksTunnel(url) {
     }
     if (Buffer.byteLength(host) > 255) throw new Error('SOCKS destination name is too long.');
     const { socket } = await SocksClient.createConnection({
-      command: 'connect', proxy, destination: { host, port: Number(port) }, timeout: handshakeTimeout,
+      command: 'connect', proxy, destination: { host, port: Number(port) }, timeout: SOCKS_HANDSHAKE_TIMEOUT_MS,
     });
     return socket;
   };

@@ -1,25 +1,69 @@
-import { createTransport } from './transport.js';
+import { createTransport, SOCKS_HANDSHAKE_TIMEOUT_MS } from './transport.js';
 import { problem } from './config.js';
+import { codexFetch } from './codex-sse.js';
 
-// Each logical stream owns its connections through retries and body consumption.
-// Editing/deleting a profile can therefore never disrupt an existing stream.
-export function routedStream(delegate, getRoute) {
-  return (model, transcript, options) => {
-    const route = getRoute();
-    if (route === undefined) return delegate(model, transcript, options);
-    const transport = createTransport(route);
-    try {
-      const stream = delegate(model, transcript, {
-        ...options, fetch: transport.fetch,
-        ...(model.api === 'openai-codex-responses' ? { transport: 'sse' } : {}),
-      });
-      const retire = () => transport.close().catch(() => {});
-      stream.result().then(retire, retire);
-      return stream;
-    } catch (error) {
-      void transport.close().catch(() => {});
-      throw error;
-    }
+// The stream lease covers retries and all response events. Once a binding is
+// retired, only streams that already hold its transport may keep using it.
+export function createModelRoutes(resolveRoute) {
+  const pools = new Map();
+  let disposed = false;
+
+  function closeIfIdle(entry) {
+    if (entry.retired && entry.users === 0) void entry.transport.close().catch(() => {});
+  }
+
+  function retire(id) {
+    const entry = pools.get(id);
+    if (!entry) return;
+    pools.delete(id);
+    entry.retired = true;
+    closeIfIdle(entry);
+  }
+
+  function currentRoute(id) {
+    let route;
+    try { route = resolveRoute(id); }
+    catch (error) { retire(id); throw error; }
+    const entry = pools.get(id);
+    if (entry && entry.route !== route) retire(id);
+    return route;
+  }
+
+  function wrap(id, delegate) {
+    return (model, transcript, options) => {
+      if (disposed) throw new Error('Model proxy session is closed.');
+      const route = currentRoute(id);
+      if (route === undefined) return delegate(model, transcript, options);
+      let entry = pools.get(id);
+      if (!entry) {
+        entry = { route, transport: createTransport(route, { modelPool: true }), users: 0, retired: false };
+        pools.set(id, entry);
+      }
+      entry.users++;
+      const release = () => { entry.users--; closeIfIdle(entry); };
+      try {
+        const codex = model.api === 'openai-codex-responses';
+        const stream = delegate(model, transcript, {
+          ...options, fetch: codex ? codexFetch(entry.transport.fetch, options?.signal) : entry.transport.fetch,
+          ...(codex ? { transport: 'sse' } : {}),
+        });
+        stream.result().then(release, release);
+        return stream;
+      } catch (error) { release(); throw error; }
+    };
+  }
+
+  return {
+    wrap, retire,
+    refresh() {
+      for (const id of pools.keys()) {
+        try { currentRoute(id); } catch { /* Next request reports the configuration error. */ }
+      }
+    },
+    dispose() {
+      disposed = true;
+      for (const id of pools.keys()) retire(id);
+    },
   };
 }
 
@@ -31,7 +75,7 @@ export async function probeEndpoint(endpoint, route) {
     origin = url.origin;
   } catch { throw problem('NO_ENDPOINT'); }
   const transport = route === undefined ? undefined : createTransport(route);
-  const signal = AbortSignal.timeout(6000);
+  const signal = AbortSignal.timeout(route?.startsWith('socks5') ? SOCKS_HANDSHAKE_TIMEOUT_MS + 5000 : 6000);
   const start = performance.now();
   try {
     const response = await (transport?.fetch ?? globalThis.fetch)(origin, {

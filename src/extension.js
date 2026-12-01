@@ -9,7 +9,7 @@ import { wrapCodexAuth } from './oauth.js';
 import { createSessionNetwork } from './session-network.js';
 import { createSessionHttp } from './session-http.js';
 import { beforeModelListeners } from './model-events.js';
-import { probeEndpoint, routedStream } from './routing.js';
+import { createModelRoutes, probeEndpoint } from './routing.js';
 
 const nativeIds = new Set(['openai-codex', 'anthropic', 'openai', 'deepseek', 'openrouter']);
 const compatibleApis = new Set(['openai-completions', 'openai-responses', 'anthropic-messages']);
@@ -67,6 +67,7 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
     return store;
   };
   const installed = new Set();
+  const modelRoutes = createModelRoutes(id => checked().route(id));
   const blocked = new Set();
   const sessionNetwork = createSessionNetwork();
   const sessionHttp = createSessionHttp();
@@ -90,6 +91,7 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
   function block(id, error) {
     if (blocked.has(id)) return;
     pi.registerProvider(blockedProvider(id, builtins.find(p => p.id === id), error));
+    modelRoutes.retire(id);
     blocked.add(id);
   }
   function activate(id) {
@@ -100,12 +102,12 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
       pi.registerProvider({
         ...native,
         auth: id === 'openai-codex' ? wrapCodexAuth(native.auth, route) : native.auth,
-        stream: routedStream(native.stream, route),
-        streamSimple: routedStream(native.streamSimple, route),
+        stream: modelRoutes.wrap(id, native.stream),
+        streamSimple: modelRoutes.wrap(id, native.streamSimple),
       });
     } else {
       // Omit the model list so Pi retains its models.json catalog and auth.
-      pi.registerProvider(id, { api, streamSimple: routedStream(getApiProvider(api).streamSimple, route) });
+      pi.registerProvider(id, { api, streamSimple: modelRoutes.wrap(id, getApiProvider(api).streamSimple) });
     }
     installed.add(id);
   }
@@ -150,6 +152,7 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
     releaseEarlyListener?.();
     releaseEarlyListener = undefined;
     activeProvider = undefined;
+    modelRoutes.dispose();
     sessionNetwork.dispose();
     sessionHttp.dispose();
   });
@@ -171,6 +174,7 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
         }
       }
       checked().save(next);
+      modelRoutes.refresh();
       for (const id of blocked) {
         if (Object.hasOwn(next.bindings, id)) continue;
         pi.unregisterProvider(id);

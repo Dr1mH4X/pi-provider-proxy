@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { inspect, promisify } from 'node:util';
@@ -34,10 +35,10 @@ async function origin(t, tls) {
 }
 
 // Process-scoped proxy/CA settings exercise Node's startup behavior without mutating the test runner.
-async function childFetch(route, url, env) {
+async function childFetch(route, url, env, modelPost = false) {
   const script = `import { createTransport } from ${JSON.stringify(transportModule)};
-    const t = createTransport(process.argv[1]);
-    try { console.log(await (await t.fetch(process.argv[2])).text()); }
+    const t = createTransport(process.argv[1], { modelPool: ${modelPost} });
+    try { console.log(await (await t.fetch(process.argv[2], ${modelPost ? "{ method: 'POST', body: 'fixture' }" : 'undefined'})).text()); }
     finally { await t.close(); }`;
   const { stdout } = await promisify(execFile)(process.execPath,
     ['--input-type=module', '-e', script, route, url], { env: { ...process.env, ...env }, timeout: 5000 });
@@ -112,6 +113,38 @@ test('OAuth retries only a transient SOCKS handshake, before posting credentials
     assert.equal(proxy.connections, deny ? 1 : 2);
     assert.equal(dst.requests.length, 1);
   }
+});
+
+test('a reset during TLS setup opens a second tunnel and submits the model POST exactly once', deadline, async t => {
+  const requests = [];
+  const secure = https.createServer({ cert: await readFile(cert), key: await readFile(key) }, (req, res) => {
+    requests.push(req.method); req.resume(); res.end('origin');
+  });
+  let clientHello;
+  const gate = net.createServer(socket => {
+    if (clientHello !== undefined) return secure.emit('connection', socket);
+    socket.once('data', data => { clientHello = data[0]; socket.destroy(); });
+  });
+  const proxy = await socksProxy(t, await listen(t, gate));
+  const url = 'https://localhost/v1';
+  assert.equal(await childFetch(`socks5h://127.0.0.1:${proxy.port}`, url, { NODE_EXTRA_CA_CERTS: fileURLToPath(cert) }, true), 'origin');
+  assert.equal(clientHello, 22);
+  assert.equal(proxy.connections, 2);
+  assert.deepEqual(requests, ['POST']);
+});
+
+test('a model POST already received by the origin is not replayed on reset', deadline, async t => {
+  let posts = 0;
+  const port = await listen(t, http.createServer(async (req, res) => {
+    for await (const _chunk of req) { /* consume the entire body */ }
+    posts++; res.socket.destroy();
+  }));
+  const proxy = await socksProxy(t, port);
+  const via = createTransport(`socks5h://127.0.0.1:${proxy.port}`, { modelPool: true });
+  t.after(() => via.close());
+  await assert.rejects(via.fetch('http://model.invalid/v1', { method: 'POST', body: 'fixture' }));
+  assert.equal(posts, 1);
+  assert.equal(proxy.connections, 1);
 });
 
 test('a proxy failure cannot fall back, and transports close independently', deadline, async t => {
