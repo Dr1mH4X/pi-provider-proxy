@@ -2,12 +2,13 @@ import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { builtinProviders } from '@earendil-works/pi-ai/providers/all';
 import { getApiProvider } from '@earendil-works/pi-ai/compat';
-import { getAgentDir } from '@earendil-works/pi-coding-agent';
+import { ExtensionRunner, getAgentDir } from '@earendil-works/pi-coding-agent';
 import { openConfig, problem } from './config.js';
 import { registerMenu } from './menu.js';
 import { wrapCodexAuth } from './oauth.js';
 import { createSessionNetwork } from './session-network.js';
 import { createSessionHttp } from './session-http.js';
+import { beforeModelListeners } from './model-events.js';
 import { probeEndpoint, routedStream } from './routing.js';
 
 const nativeIds = new Set(['openai-codex', 'anthropic', 'openai', 'deepseek', 'openrouter']);
@@ -54,7 +55,7 @@ function blockedProvider(id, native, error) {
   };
 }
 
-export default function providerProxy(pi) {
+export default function providerProxy(pi, HostRunner = ExtensionRunner) {
   const dir = getAgentDir();
   const builtins = builtinProviders();
   const catalog = supportedCatalog(dir, builtins);
@@ -128,19 +129,36 @@ export default function providerProxy(pi) {
       }
     }
   }
-  pi.on('model_select', (event, ctx) => selectProvider(event.model?.provider, ctx));
+  const prepared = new WeakSet();
+  let releaseEarlyListener;
+  function prepareModel(event, ctx) {
+    if (prepared.has(event)) return;
+    selectProvider((event.type === 'model_select' ? event.model : ctx.model)?.provider, ctx);
+    prepared.add(event);
+  }
+  function configureEarlyListener() {
+    if (store?.read().followModel) {
+      releaseEarlyListener ??= beforeModelListeners(HostRunner.prototype, commandHandler, prepareModel);
+    } else {
+      releaseEarlyListener?.();
+      releaseEarlyListener = undefined;
+    }
+  }
+  pi.on('model_select', prepareModel);
   pi.on('before_agent_start', (_event, ctx) => selectProvider(ctx.model?.provider, ctx));
   pi.on('session_shutdown', () => {
+    releaseEarlyListener?.();
+    releaseEarlyListener = undefined;
     activeProvider = undefined;
     sessionNetwork.dispose();
     sessionHttp.dispose();
   });
-  pi.on('session_start', (_event, ctx) => {
-    selectProvider(ctx.model?.provider, ctx);
+  pi.on('session_start', (event, ctx) => {
+    prepareModel(event, ctx);
     if (loadError) ctx.ui.notify(loadError.message, 'error');
     else if (blocked.size) ctx.ui.notify(`${[...blocked].join(', ')} — ${problem('STALE_BINDING').message}`, 'warning');
   });
-  registerMenu(pi, {
+  const commandHandler = registerMenu(pi, {
     read: () => checked().read(),
     save: next => {
       // Register before publishing. Until save succeeds, each wrapper still reads the old snapshot.
@@ -159,6 +177,7 @@ export default function providerProxy(pi) {
         installed.delete(id);
         blocked.delete(id);
       }
+      configureEarlyListener();
       applySessionRoute();
     },
     providers: ctx => {
@@ -172,4 +191,5 @@ export default function providerProxy(pi) {
       return probeEndpoint(model?.baseUrl, checked().route(id));
     },
   });
+  configureEarlyListener();
 }

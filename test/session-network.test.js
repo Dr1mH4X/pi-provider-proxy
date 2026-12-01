@@ -190,6 +190,67 @@ test('route changes and shutdown respect a later independent slot replacement', 
   }
 });
 
+test('Pi runtime resets use the live model on the first fetch or WebSocket and preserve host defaults', deadline, async t => {
+  const piEntry = import.meta.resolve('@earendil-works/pi-coding-agent');
+  const { configureHttpDispatcher } = await import(new URL('./core/http-dispatcher.js', piEntry));
+  const piUndici = createRequire(piEntry)('undici');
+  const dst = await endpoint(t);
+  const hostProxy = await connectProxy(t, dst.port);
+  const modelProxy = await connectProxy(t, dst.port);
+  const agents = [];
+  t.after(() => Promise.all(agents.map(agent => agent.close())));
+  // Force even loopback through a fixture. EnvHttpProxyAgent rereads no_proxy
+  // at dispatch, so keep the fixture environment for the whole test.
+  const env = process.env;
+  process.env = { ...env, http_proxy: route(hostProxy.port), https_proxy: route(hostProxy.port), no_proxy: '', NO_PROXY: '' };
+  t.after(() => { process.env = env; });
+  function configure(timeout) {
+    configureHttpDispatcher(timeout);
+    agents.push(globalThis[slots[1]]);
+    return slots.map(key => Object.getOwnPropertyDescriptor(globalThis, key));
+  }
+
+  configure(300_000);
+  const proto = Object.getPrototypeOf(agents[0]);
+  const originalMethod = Object.getOwnPropertyDescriptor(proto, 'dispatch');
+  const capturedFetch = globalThis.fetch;
+  const session = network(t);
+  session.set(route(modelProxy.port));
+  configure(60_000); // TUI applyRuntimeSettings, after the last extension event.
+  assert.equal(await text(capturedFetch(dst.url)), 'fixture');
+  assert.ok(modelProxy.requests.length);
+  assert.equal(hostProxy.requests.length, 0);
+  assert.equal(await text(nativeFetch(dst.url)), 'fixture');
+  const latest = configure(30_000); // /settings can do it again, without /reload.
+  assert.equal(await socketMessage(globalThis.WebSocket, dst.url), 'ok');
+  assert.equal(await socketMessage(NativeWebSocket, dst.url), 'ok');
+  assert.equal(hostProxy.requests.length, 0);
+
+  const blocked = new Error('blocked');
+  session.set(blocked);
+  await assert.rejects(capturedFetch(dst.url), err => err.cause === blocked);
+  const explicit = new piUndici.EnvHttpProxyAgent({ httpProxy: route(hostProxy.port), noProxy: '', proxyTunnel: true });
+  agents.push(explicit);
+  assert.equal(await text(capturedFetch(dst.url, { dispatcher: explicit })), 'fixture');
+  // Even a former Pi default is independent once Pi has replaced it.
+  assert.equal(await text(capturedFetch(dst.url, { dispatcher: agents[0] })), 'fixture');
+  assert.equal(await text(capturedFetch(dst.local)), 'fixture');
+  assert.ok(hostProxy.requests.some(r => r.authority === `127.0.0.1:${dst.port}`));
+  session.set(undefined);
+  assert.equal(await text(capturedFetch(dst.url)), 'fixture');
+  assert.equal(hostProxy.requests.at(-1).authority, `fixture.invalid:${dst.port}`);
+  await session.dispose();
+  assert.deepEqual(slots.map(key => Object.getOwnPropertyDescriptor(globalThis, key)), latest);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(proto, 'dispatch'), originalMethod);
+
+  const nextSession = network(t);
+  nextSession.set(blocked);
+  await session.dispose(); // A late second release must leave the new session armed.
+  await assert.rejects(capturedFetch(dst.url), err => err.cause === blocked);
+  await nextSession.dispose();
+  assert.deepEqual(Object.getOwnPropertyDescriptor(proto, 'dispatch'), originalMethod);
+});
+
 test('Pi 1.7 configured globals, its Undici, and previously captured native fetch all use the route', deadline, async t => {
   const piEntry = import.meta.resolve('@earendil-works/pi-coding-agent');
   const { configureHttpDispatcher } = await import(new URL('./core/http-dispatcher.js', piEntry));

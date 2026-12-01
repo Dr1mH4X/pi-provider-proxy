@@ -133,7 +133,7 @@ async function testRoute(services, ctx, provider, language) {
 export function registerMenu(pi, services, detect = deviceLanguage) {
   const language = detect();
   const text = messages(language);
-  pi.registerCommand('proxy', {
+  const command = {
     description: text.title,
     async handler(_args, ctx) {
       if (!ctx.hasUI) return;
@@ -206,5 +206,7 @@ export function registerMenu(pi, services, detect = deviceLanguage) {
         }
       }
     },
-  });
+  };
+  pi.registerCommand('proxy', command);
+  return command.handler;
 }

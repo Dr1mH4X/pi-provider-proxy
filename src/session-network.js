@@ -16,6 +16,12 @@ function rejectDispatch(handler, error) {
   return false;
 }
 
+function dispatchRoute(route, options, handler) {
+  if (route.error) return rejectDispatch(handler, route.error);
+  // Our pinned 7.30 dispatcher accepts both legacy and modern handlers.
+  return route.dispatcher.dispatch(options, handler);
+}
+
 class SessionDispatcher extends Dispatcher {
   #original;
   #adapt;
@@ -33,26 +39,46 @@ class SessionDispatcher extends Dispatcher {
 
   dispatch(options, handler) {
     const route = this.#state.route;
-    // A reference captured while enabled can still be used after unhooking.
-    if (!route || isLoopbackHost(new URL(options.origin).hostname)) {
-      return this.#original.dispatch(options, this.#adapt(handler));
-    }
-    if (route.error) return rejectDispatch(handler, route.error);
-    // Our pinned 7.30 dispatcher accepts both legacy and modern handlers.
-    return route.dispatcher.dispatch(options, handler);
+    if (route && !isLoopbackHost(new URL(options.origin).hostname)) return dispatchRoute(route, options, handler);
+    return this.#original.dispatch(options, this.#adapt(handler));
   }
 }
 
 function restore(hooks) {
-  for (const { key, descriptor, installed } of hooks) {
-    if (globalThis[key] !== installed) continue;
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-    else delete globalThis[key];
+  for (const { target, key, descriptor, installed } of hooks) {
+    if (Object.getOwnPropertyDescriptor(target, key)?.value !== installed) continue;
+    if (descriptor) Object.defineProperty(target, key, descriptor);
+    else delete target[key];
   }
+}
+
+// Pi 1.7 replaces BOTH non-configurable data slots after session_start and on
+// idle-timeout changes. Its .1 adapter calls .2.dispatch on the host agent.
+// Take the prototype from the running host (Pi can have its own Undici copy).
+// Shadow dispatch on that class only, and delegate every other instance.
+function installPiDispatcher(state, host, adapter) {
+  const target = host && Object.getPrototypeOf(host);
+  const adapterType = adapter && Object.getPrototypeOf(adapter)?.constructor;
+  // Pi 1.7's CLI bundle emits EnvHttpProxyAgent2 and _Dispatcher1Wrapper.
+  if (!/^EnvHttpProxyAgent\d*$/.test(target?.constructor?.name) || !/^_?Dispatcher1Wrapper\d*$/.test(adapterType?.name)) return;
+  // Only shadow the inherited method on a stock, extensible class prototype.
+  // Respect instance/class overrides and fall back to the slot facades there.
+  if (Object.hasOwn(host, 'dispatch') || Object.hasOwn(target, 'dispatch') || !Object.isExtensible(target)) return;
+  const dispatch = target.dispatch;
+  function installed(options, handler) {
+    if (this === globalThis[modern] && state.route && !isLoopbackHost(new URL(options.origin).hostname)) {
+      return dispatchRoute(state.route, options, handler);
+    }
+    return dispatch.call(this, options, handler);
+  }
+  Object.defineProperty(target, 'dispatch', { configurable: true, writable: true, value: installed });
+  return { target, key: 'dispatch', installed };
 }
 
 function install(state) {
   const previous = { [legacy]: globalThis[legacy], [modern]: globalThis[modern] };
+  const piHook = installPiDispatcher(state, previous[modern], previous[legacy]);
+  if (piHook) return [piHook];
   const hooks = [];
   try {
     for (const key of [legacy, modern]) {
@@ -68,7 +94,7 @@ function install(state) {
       Object.defineProperty(globalThis, key, descriptor ? { value: installed } : {
         value: installed, configurable: true, writable: true,
       });
-      hooks.push({ key, descriptor, installed });
+      hooks.push({ target: globalThis, key, descriptor, installed });
     }
     return hooks;
   } catch (error) {

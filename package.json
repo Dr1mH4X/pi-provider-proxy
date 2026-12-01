@@ -1,6 +1,6 @@
 {
   "name": "@zllf/pi-provider-proxy",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Per-provider HTTP and SOCKS routes for the Pi terminal",
   "type": "module",
   "repository": {
@@ -26,7 +26,7 @@
   ],
   "pi": {
     "extensions": [
-      "./src/extension.js"
+      "./src/entry.cjs"
     ]
   },
   "scripts": {

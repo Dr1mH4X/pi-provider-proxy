@@ -10,7 +10,7 @@ export function isLoopbackHost(hostname) {
   try {
     const authority = isIP(host) === 6 ? `[${host}]` : host;
     const canonical = new URL(`http://${authority}`).hostname;
-    return canonical === '0.0.0.0' || canonical.startsWith('127.') ||
+    return canonical === '0.0.0.0' || (isIP(canonical) === 4 && canonical.startsWith('127.')) ||
       canonical === '[::1]' || canonical === '[::]' || /^\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]$/.test(canonical);
   } catch { return false; }
 }

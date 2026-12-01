@@ -53,7 +53,14 @@ test('Pi routes usage, compatibility completions and native HTTP through the sel
     import { writeFileSync } from 'node:fs';
     import http from 'node:http';
     import { completeSimple } from '@earendil-works/pi-ai/compat';
-    export default pi => pi.on('session_start', async (_event, ctx) => {
+    export default pi => {
+      let switchStatus;
+      pi.on('model_select', async event => {
+        if (event.model.provider === 'other') {
+          switchStatus = await (await fetch('http://during-switch.invalid/usage')).text();
+        }
+      });
+      pi.on('session_start', async (_event, ctx) => {
       const result = {};
       try {
         result.provider = ctx.model.provider;
@@ -63,23 +70,25 @@ test('Pi routes usage, compatibility completions and native HTTP through the sel
         result.naming = reply.stopReason;
         if (reply.errorMessage) result.namingError = reply.errorMessage;
         result.switched = await pi.setModel(ctx.modelRegistry.find('other', 'fixture'));
+        result.duringSwitch = switchStatus;
         result.afterSwitch = await (await fetch('http://second.invalid/usage')).text();
         result.native = await new Promise((resolve, reject) => {
           http.get('http://native.invalid/status', res => { res.resume(); res.on('end', () => resolve(res.statusCode)); }).on('error', reject);
         });
       } catch (error) { result.error = String(error); }
       writeFileSync(${JSON.stringify(report)}, JSON.stringify(result));
-    });`);
-  const child = exec(process.execPath, [cli, '--offline', '--no-session', '--no-approve', '--no-extensions', '-e', root, '-e', fixture,
+    }); };`);
+  // Consumer deliberately comes first and awaits its fetch inside each event.
+  const child = exec(process.execPath, [cli, '--offline', '--no-session', '--no-approve', '--no-extensions', '-e', fixture, '-e', root,
     '--no-mcp', '--no-tools', '--mode', 'rpc', '--model', 'openai-codex/gpt-5.4'], {
     cwd: dir, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: dir }, timeout: 20000,
   });
   child.child.stdin.end('{"type":"get_commands","id":"check"}\n');
   await child;
   const result = JSON.parse(await readFile(report, 'utf8'));
-  assert.deepEqual(result, { provider: 'openai-codex', usage: 'usage-fixture', naming: 'stop', switched: true, afterSwitch: 'usage-fixture', native: 200 });
+  assert.deepEqual(result, { provider: 'openai-codex', usage: 'usage-fixture', naming: 'stop', switched: true, duringSwitch: 'usage-fixture', afterSwitch: 'usage-fixture', native: 200 });
   assert.deepEqual(new Set(socks.requests.map(r => r.host)), new Set(['usage.invalid', 'codex.invalid']));
-  assert.deepEqual(new Set(http.requests.map(r => r.authority)), new Set(['second.invalid:80', 'native.invalid:80']));
+  assert.deepEqual(new Set(http.requests.map(r => r.authority)), new Set(['during-switch.invalid:80', 'second.invalid:80', 'native.invalid:80']));
   assert.deepEqual(upgrades, ['codex.invalid']);
   assert.ok(origins.some(([host, path]) => host === 'codex.invalid' && path.endsWith('/codex/responses')));
 });
