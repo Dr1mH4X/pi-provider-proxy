@@ -1,12 +1,14 @@
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { addAbortListener, once } from 'node:events';
+import { connect as openTcp, isIP } from 'node:net';
 import { domainToASCII } from 'node:url';
-import { Agent, Pool, ProxyAgent, Request as UndiciRequest, buildConnector, fetch as dispatchFetch } from 'undici';
+import { Agent, Client, Pool, ProxyAgent, Request as UndiciRequest, buildConnector, fetch as dispatchFetch } from 'undici';
 import { SocksClient } from 'socks';
+import { createConnectionDemand } from './connection-demand.js';
+import { retryConnector } from './connection-retry.js';
 
 export const SOCKS_HANDSHAKE_TIMEOUT_MS = 20_000;
 const modelPoolOptions = { connections: 4, keepAliveTimeout: 90_000, keepAliveMaxTimeout: 90_000 };
-const earlyResetWindowMs = 5_000;
 
 function invalidProxy() {
   return new TypeError('Invalid proxy URL (expected an HTTP, HTTPS, SOCKS5, or SOCKS5H proxy authority).');
@@ -35,7 +37,7 @@ export function validateProxyUrl(value) {
   }
 }
 
-function socksFailure(error) {
+export function socksFailure(error) {
   // SocksClientError also holds the plaintext proxy credentials. Copy only a code.
   const msg = error?.message ?? '';
   let code = 'SOCKS_CONNECT';
@@ -45,7 +47,28 @@ function socksFailure(error) {
   return Object.assign(new Error('SOCKS proxy connection failed.'), { code });
 }
 
-function socksAgent(url, retrySocksHandshake, modelPool) {
+export async function openSocks(options, signal) {
+  if (!signal) return (await SocksClient.createConnection(options)).socket;
+  signal.throwIfAborted();
+  const { host, port } = options.proxy;
+  const socket = openTcp({ host, port });
+  const abort = addAbortListener(signal, () => socket.destroy());
+  try {
+    await once(socket, 'connect', { signal });
+    socket.setNoDelay(true);
+    await SocksClient.createConnection({ ...options, existing_socket: socket });
+    signal.throwIfAborted();
+    return socket;
+  } catch (error) {
+    socket.destroy();
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    abort[Symbol.dispose]();
+  }
+}
+
+function socksConnector(url) {
   const proxy = {
     type: 5,
     host: url.hostname.replace(/^\[|\]$/g, ''),
@@ -78,39 +101,41 @@ function socksAgent(url, retrySocksHandshake, modelPool) {
     } catch (error) { socket.destroy(); throw error; }
   }
 
-  async function connect(options) {
-    const start = performance.now();
-    try { return await connectOnce(options); }
-    catch (error) {
-      const retryOAuth = retrySocksHandshake && ['SOCKS_TIMEOUT', 'SOCKS_RESET'].includes(error.code);
-      const earlyModelReset = modelPool && performance.now() - start <= earlyResetWindowMs &&
-        ['SOCKS_RESET', 'ECONNRESET'].includes(error.code);
-      if (!retryOAuth && !earlyModelReset) throw error;
-      // Undici receives a socket only after connect resolves. No HTTP bytes have been sent.
-      return connectOnce(options);
-    }
-  }
-
-  return new Agent({
-    ...(modelPool && modelPoolOptions),
-    connect(options, callback) { connect(options).then(socket => callback(null, socket), callback); },
-  });
+  return (options, callback) => { connectOnce(options).then(socket => callback(null, socket), callback); };
 }
 
-export function createRouteDispatcher(route, retryHandshake = false, modelPool = false) {
+export function createRouteDispatcher(route, retrySocksTimeout = false, modelPool = false) {
   const poolOptions = modelPool ? modelPoolOptions : {};
-  if (route === 'direct') return new Agent({ ...poolOptions, connect: { rejectUnauthorized: true } });
+  const demand = createConnectionDemand();
+  let dispatcher;
+  function factory(origin, options) {
+    const key = new URL(origin).origin;
+    const Dispatcher = options.connections === 1 ? Client : Pool;
+    const connect = retryConnector(options.connect, {
+      active: () => !dispatcher.destroyed && demand.waiting(key), retrySocksTimeout,
+    });
+    return new Dispatcher(origin, { ...options, connect });
+  }
+  if (route === 'direct') {
+    dispatcher = new Agent({ ...poolOptions, factory, connect: buildConnector({ rejectUnauthorized: true }) });
+    return demand.attach(dispatcher);
+  }
   const url = new URL(validateProxyUrl(route));
-  if (url.protocol.startsWith('socks')) return socksAgent(url, retryHandshake, modelPool);
+  if (url.protocol.startsWith('socks')) {
+    dispatcher = new Agent({ ...poolOptions, factory, connect: socksConnector(url) });
+    return demand.attach(dispatcher);
+  }
 
   let token;
   if (url.username || url.password) {
     const basic = `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`;
     token = `Basic ${Buffer.from(basic).toString('base64')}`;
   }
-  return new ProxyAgent({
+  dispatcher = new ProxyAgent({
     ...poolOptions,
     uri: url.origin, token, proxyTunnel: true,
+    // Retry the whole CONNECT and origin TLS setup before handing off its socket.
+    factory,
     // ProxyAgent passes even an IP literal as SNI. Let the connector derive SNI
     // from the proxy host, omitting it for IPs while TLS still verifies their SAN.
     clientFactory: (origin, { connect }) => new Pool(origin, {
@@ -118,6 +143,7 @@ export function createRouteDispatcher(route, retryHandshake = false, modelPool =
     }),
     proxyTls: { rejectUnauthorized: true }, requestTls: { rejectUnauthorized: true },
   });
+  return demand.attach(dispatcher);
 }
 
 /** Owns one dispatcher. Call close() on retirement to terminate outstanding requests. */

@@ -32,11 +32,12 @@ function forward(client, port, ready) {
   target.once('close', () => client.destroy());
 }
 
-export async function connectProxy(t, targetPort, { tls, deny = false } = {}) {
+export async function connectProxy(t, targetPort, { tls, deny = false, resetConnections = 0 } = {}) {
   const requests = [];
   const server = tls ? https.createServer(tls) : http.createServer();
   server.on('connect', (req, client, head) => {
     requests.push({ authority: req.url, headers: req.headers });
+    if (requests.length <= resetConnections) return client.destroy();
     if (deny) return client.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
     forward(client, targetPort, target => {
       target.write(head);
@@ -84,12 +85,12 @@ async function socksHandshake(socket, auth) {
   return { type, host, port, username, password };
 }
 
-export async function socksProxy(t, targetPort, { auth = false, deny = false, resetFirst = false } = {}) {
+export async function socksProxy(t, targetPort, { auth = false, deny = false, resetConnections = 0 } = {}) {
   const requests = [];
   let connections = 0;
   const server = net.createServer(client => {
     connections++;
-    if (resetFirst && connections === 1) return client.destroy();
+    if (connections <= resetConnections) return client.destroy();
     socksHandshake(client, auth).then(request => {
       requests.push(request);
       const reply = Buffer.from([5, deny ? 5 : 0, 0, 1, 127, 0, 0, 1, 0, 0]);

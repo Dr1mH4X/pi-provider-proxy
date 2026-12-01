@@ -104,7 +104,7 @@ for (const scheme of ['socks5', 'socks5h']) {
 test('OAuth retries only a transient SOCKS handshake, before posting credentials', deadline, async t => {
   const dst = await origin(t);
   for (const deny of [false, true]) {
-    const proxy = await socksProxy(t, dst.port, { resetFirst: !deny, deny });
+    const proxy = await socksProxy(t, dst.port, { resetConnections: deny ? 0 : 1, deny });
     const via = createTransport(`socks5h://127.0.0.1:${proxy.port}`, { retrySocksHandshake: true });
     t.after(() => via.close());
     const call = via.fetch('http://provider.invalid/oauth/token', { method: 'POST', body: 'fixture' });
@@ -115,22 +115,56 @@ test('OAuth retries only a transient SOCKS handshake, before posting credentials
   }
 });
 
-test('a reset during TLS setup opens a second tunnel and submits the model POST exactly once', deadline, async t => {
-  const requests = [];
-  const secure = https.createServer({ cert: await readFile(cert), key: await readFile(key) }, (req, res) => {
-    requests.push(req.method); req.resume(); res.end('origin');
+for (const scheme of ['http', 'socks5h']) {
+  test(`a reset during TLS setup through ${scheme} opens another tunnel and submits the model POST once`, deadline, async t => {
+    const requests = [];
+    const secure = https.createServer({ cert: await readFile(cert), key: await readFile(key) }, (req, res) => {
+      requests.push(req.method); req.resume(); res.end('origin');
+    });
+    let clientHello;
+    const gate = net.createServer(socket => {
+      if (clientHello !== undefined) return secure.emit('connection', socket);
+      socket.once('data', data => { clientHello = data[0]; socket.destroy(); });
+    });
+    const port = await listen(t, gate);
+    const proxy = scheme === 'http' ? await connectProxy(t, port) : await socksProxy(t, port);
+    const url = 'https://localhost/v1';
+    assert.equal(await childFetch(`${scheme}://127.0.0.1:${proxy.port}`, url, { NODE_EXTRA_CA_CERTS: fileURLToPath(cert) }, true), 'origin');
+    assert.equal(clientHello, 22);
+    assert.equal(proxy.requests.length, 2);
+    assert.deepEqual(requests, ['POST']);
   });
-  let clientHello;
-  const gate = net.createServer(socket => {
-    if (clientHello !== undefined) return secure.emit('connection', socket);
-    socket.once('data', data => { clientHello = data[0]; socket.destroy(); });
+}
+
+test('exhausting three silent retries reports the SOCKS reset and sends no POST', deadline, async t => {
+  const dst = await origin(t);
+  const proxy = await socksProxy(t, dst.port, { resetConnections: 5 });
+  const via = transport(t, `socks5h://127.0.0.1:${proxy.port}`);
+  await assert.rejects(via.fetch('https://provider.invalid/v1', { method: 'POST', body: 'fixture' }), error => {
+    assert.equal(error.message, 'fetch failed');
+    assert.equal(error.cause?.message, 'SOCKS proxy connection failed.');
+    assert.equal(error.cause?.code, 'SOCKS_RESET');
+    return true;
   });
-  const proxy = await socksProxy(t, await listen(t, gate));
-  const url = 'https://localhost/v1';
-  assert.equal(await childFetch(`socks5h://127.0.0.1:${proxy.port}`, url, { NODE_EXTRA_CA_CERTS: fileURLToPath(cert) }, true), 'origin');
-  assert.equal(clientHello, 22);
-  assert.equal(proxy.connections, 2);
-  assert.deepEqual(requests, ['POST']);
+  assert.equal(proxy.connections, 4);
+  assert.equal(dst.requests.length, 0);
+  // A later dispatch (including a host retry) starts its own connection budget.
+  assert.equal(await (await via.fetch('http://provider.invalid/v1', { method: 'POST', body: 'new request' })).text(), 'origin');
+  assert.equal(proxy.connections, 6);
+  assert.deepEqual(dst.requests.map(request => request.body), ['new request']);
+});
+
+test('an exhausted HTTP CONNECT returns Undici’s original error without internal reconnects', deadline, async t => {
+  const dst = await origin(t);
+  const proxy = await connectProxy(t, dst.port, { resetConnections: 5 });
+  const via = transport(t, `http://127.0.0.1:${proxy.port}`);
+  await assert.rejects(via.fetch('http://provider.invalid/v1', { signal: AbortSignal.timeout(3500) }), error => {
+    assert.equal(error.message, 'fetch failed');
+    assert.equal(error.cause?.code, 'UND_ERR_SOCKET');
+    return true;
+  });
+  assert.equal(proxy.requests.length, 4);
+  assert.equal(dst.requests.length, 0);
 });
 
 test('a model POST already received by the origin is not replayed on reset', deadline, async t => {

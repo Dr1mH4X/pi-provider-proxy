@@ -14,7 +14,7 @@ pi install npm:@zllf/pi-provider-proxy
 pi update npm:@zllf/pi-provider-proxy
 ```
 
-在已打开的 Pi 会话中运行 `/reload`，然后输入 `/proxy`。也可以用 `pi install git:github.com/Zllf/pi-provider-proxy@v0.2.2` 固定 GitHub 版本。要求 Node.js 22.19 或更高版本，已在 Pi 1.7.0 验证。
+在已打开的 Pi 会话中运行 `/reload`，然后输入 `/proxy`。也可以用 `pi install git:github.com/Zllf/pi-provider-proxy@v0.2.3` 固定 GitHub 版本。要求 Node.js 22.19 或更高版本，已在 Pi 1.7.0 验证。
 
 ## 配置代理
 
@@ -24,6 +24,8 @@ pi update npm:@zllf/pi-provider-proxy
 4. 用「测试路由」检查能否连到服务商。收到 `401` 表示已收到目标站点的响应，账号权限可通过实际对话验证。
 
 同一 Pi 会话内，同一服务商的多轮模型请求会复用代理连接。每个目标站点最多并发使用 4 条连接，空闲连接最长保留 90 秒，实际时长取决于上游。换代理后，新请求使用新路由，已开始的回答继续走原连接。SOCKS5 建连时限为 20 秒，调用方可以设置更短的请求期限。
+
+扩展接管的连接在请求发出前遇到重置时，会在同一路由上静默补试，最多 3 次。补试在首次建连后的 5 秒内启动，耗尽后按原有方式报告最后一次错误。调用方发起的新请求有自己的补试次数。
 
 **带密码的代理**可以直接粘贴 `socks5://用户名:密码@主机:端口`。输入时显示星号，完整地址以明文保存在 `~/.pi/agent/provider-proxy.json`，macOS 和 Linux 文件权限为 `0600`。也可以用 `$NAME` 引用保存完整地址的环境变量。
 

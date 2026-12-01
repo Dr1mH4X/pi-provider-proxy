@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import http from 'node:http';
+import net from 'node:net';
 import { createRequire } from 'node:module';
 import { networkInterfaces } from 'node:os';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { gzipSync } from 'node:zlib';
 import { connectProxy, listen, socksProxy } from './fixtures/transport/servers.js';
 
@@ -79,6 +81,59 @@ test('native and npm defaults use the current session route, including captured 
   session.set(undefined);
   assert.deepEqual(slots.map(key => Object.getOwnPropertyDescriptor(globalThis, key)), original);
   await session.dispose();
+});
+
+test('session fetch and WebSocket reconnect through the selected route', deadline, async t => {
+  const dst = await endpoint(t);
+  const session = network(t);
+  const fetchProxy = await socksProxy(t, dst.port, { resetConnections: 3 });
+  session.set(`socks5h://127.0.0.1:${fetchProxy.port}`);
+  assert.equal(await text(nativeFetch(dst.url)), 'fixture');
+  assert.equal(fetchProxy.connections, 4);
+  assert.equal(fetchProxy.requests.length, 1);
+
+  const wsProxy = await socksProxy(t, dst.port, { resetConnections: 1 });
+  session.set(`socks5h://127.0.0.1:${wsProxy.port}`);
+  assert.equal(await socketMessage(NativeWebSocket, dst.url), 'ok');
+  assert.equal(wsProxy.connections, 2);
+  assert.equal(wsProxy.requests.length, 1);
+});
+
+test('session Fetch stops opening connections after the last waiter cancels', deadline, async t => {
+  let attempts = 0;
+  const proxy = net.createServer(socket => {
+    attempts++;
+    socket.destroy();
+  });
+  const port = await listen(t, proxy);
+  network(t).set(`socks5h://127.0.0.1:${port}`);
+  for (const fetch of [nativeFetch, npmUndici.fetch]) {
+    const controller = new AbortController();
+    const first = once(proxy, 'connection');
+    const expected = attempts + 1;
+    const rejected = assert.rejects(fetch('http://fixture.invalid/abort', { signal: controller.signal }), { name: 'AbortError' });
+    await first;
+    controller.abort();
+    await rejected;
+    await delay(750);
+    assert.equal(attempts, expected);
+  }
+});
+
+test('cancelling one session Fetch preserves a concurrent waiter for the same origin', deadline, async t => {
+  const dst = await endpoint(t);
+  const proxy = await socksProxy(t, dst.port, { resetConnections: 2 });
+  network(t).set(`socks5h://127.0.0.1:${proxy.port}`);
+  const controller = new AbortController();
+  const failed = assert.rejects(nativeFetch(dst.url, { signal: controller.signal }), { name: 'AbortError' });
+  const live = text(nativeFetch(dst.url));
+  // Both initial connections are reset. One caller cancels during backoff.
+  for (let i = 0; i < 100 && proxy.connections < 2; i++) await delay(5);
+  assert.ok(proxy.connections >= 2);
+  controller.abort();
+  await failed;
+  assert.equal(await live, 'fixture');
+  assert.ok(proxy.connections > 2);
 });
 
 test('proxy failure and unresolved routes block remote dispatch and preserve loopback', deadline, async t => {

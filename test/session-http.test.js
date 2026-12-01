@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { inspect, promisify } from 'node:util';
@@ -100,6 +101,74 @@ for (const scheme of ['http', 'socks5', 'socks5h']) {
     }
   });
 }
+
+for (const scheme of ['http', 'socks5h']) {
+  test(`native HTTPS retries TLS setup through ${scheme}, then sends the POST once`, deadline, async t => {
+    let starts = 0;
+    let posts = 0;
+    const secure = https.createServer(tls, async (req, res) => {
+      for await (const _chunk of req) { /* consume the body */ }
+      posts++;
+      res.end('origin');
+    });
+    const gate = net.createServer(socket => {
+      if (++starts > 1) return secure.emit('connection', socket);
+      socket.once('data', () => socket.destroy());
+    });
+    const port = await listen(t, gate);
+    const proxy = scheme === 'http' ? await connectProxy(t, port) : await socksProxy(t, port);
+    session(t).set(`${scheme}://127.0.0.1:${proxy.port}`);
+    assert.equal(await request(`https://remote.invalid:${port}`, { ca: tls.cert, servername: 'localhost' }, 'payload'), 'origin');
+    assert.equal(starts, 2);
+    assert.equal(proxy.requests.length, 2);
+    assert.equal(posts, 1);
+  });
+}
+
+test('cancelling native HTTP during proxy setup stops new connection attempts', deadline, async t => {
+  let connections = 0;
+  const controller = new AbortController();
+  const proxy = net.createServer(socket => {
+    connections++;
+    socket.destroy();
+    controller.abort();
+  });
+  session(t).set(`socks5h://127.0.0.1:${await listen(t, proxy)}`);
+  await assert.rejects(request('http://remote.invalid/v1', { signal: controller.signal }));
+  assert.equal(connections, 1);
+});
+
+for (const phase of ['SOCKS negotiation', 'origin TLS']) {
+  test(`cancelling native HTTPS closes a socket stalled in ${phase}`, deadline, async t => {
+    const stall = net.createServer();
+    const port = await listen(t, stall);
+    const proxy = phase === 'origin TLS' && await connectProxy(t, port);
+    session(t).set(proxy ? `http://127.0.0.1:${proxy.port}` : `socks5h://127.0.0.1:${port}`);
+    const controller = new AbortController();
+    const incoming = once(stall, 'connection');
+    const result = request(`https://remote.invalid:${port}`, { signal: controller.signal });
+    const rejected = assert.rejects(result, { code: 'ABORT_ERR' });
+    const [peer] = await incoming;
+    const closed = once(peer, 'close');
+    await once(peer, 'data');
+    controller.abort();
+    await rejected;
+    await closed;
+  });
+}
+
+test('cancelling a native SOCKS5 request also releases a pending destination lookup', deadline, async t => {
+  const proxy = net.createServer(() => assert.fail('The proxy should not receive a connection before DNS completes.'));
+  const port = await listen(t, proxy);
+  session(t).set(`socks5://127.0.0.1:${port}`);
+  const controller = new AbortController();
+  const { promise: started, resolve: start } = Promise.withResolvers();
+  const lookup = () => start();
+  const rejected = assert.rejects(request('http://remote.invalid/', { lookup, signal: controller.signal }), { code: 'ABORT_ERR' });
+  await started;
+  controller.abort();
+  await rejected;
+});
 
 test('unavailable routes fail closed while loopback and explicit agents use native routing', deadline, async t => {
   const dst = await origin(t);
