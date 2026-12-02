@@ -67,6 +67,31 @@ test('invalidating a resolved env route closes the idle pool and a new stream fa
   assert.throws(() => call(model, () => assert.fail('delegate called')), /Proxy variable unavailable/);
 });
 
+test('model route keeps Codex auto transport when the session follows the model route', { timeout: 8000 }, async t => {
+  const dst = await endpoint(t, 'routed');
+  const routes = createModelRoutes(() => dst.route, () => true);
+  t.after(() => routes.dispose());
+  const call = routes.wrap('provider', run);
+  await call(model, options => {
+    assert.equal(options.transport, 'auto');
+    assert.equal(typeof options.fetch, 'function');
+    return get(options.fetch);
+  }, { transport: 'auto' }).result();
+  await Promise.all(dst.sockets.values());
+});
+
+test('model route keeps SSE when the session does not follow the model route', { timeout: 8000 }, async t => {
+  const dst = await endpoint(t, 'routed');
+  const routes = createModelRoutes(() => dst.route, () => false);
+  t.after(() => routes.dispose());
+  const call = routes.wrap('provider', run);
+  await call(model, options => {
+    assert.equal(options.transport, 'sse');
+    return get(options.fetch);
+  }, { transport: 'auto' }).result();
+  await Promise.all(dst.sockets.values());
+});
+
 test('unbind releases the proxy and forwards the caller’s original fetch and transport', { timeout: 8000 }, async t => {
   const dst = await endpoint(t, 'routed');
   let selected = dst.route;

@@ -67,7 +67,10 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
     return store;
   };
   const registrations = new Map();
-  const modelRoutes = createModelRoutes(id => checked().route(id));
+  const modelRoutes = createModelRoutes(
+    id => checked().route(id),
+    () => store?.read().followModel === true,
+  );
   const blocked = new Set();
   const sessionNetwork = createSessionNetwork();
   const sessionHttp = createSessionHttp();

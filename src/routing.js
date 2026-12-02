@@ -4,7 +4,7 @@ import { codexFetch } from './codex-sse.js';
 
 // The stream lease covers retries and all response events. Once a binding is
 // retired, only streams that already hold its transport may keep using it.
-export function createModelRoutes(resolveRoute) {
+export function createModelRoutes(resolveRoute, followsModelRoute = () => false) {
   const pools = new Map();
   let disposed = false;
 
@@ -43,9 +43,11 @@ export function createModelRoutes(resolveRoute) {
       const release = () => { entry.users--; closeIfIdle(entry); };
       try {
         const codex = model.api === 'openai-codex-responses';
+        const useSse = codex && !followsModelRoute();
         const stream = delegate(model, transcript, {
-          ...options, fetch: codex ? codexFetch(entry.transport.fetch, options?.signal) : entry.transport.fetch,
-          ...(codex ? { transport: 'sse' } : {}),
+          ...options,
+          fetch: codex ? codexFetch(entry.transport.fetch, options?.signal) : entry.transport.fetch,
+          ...(useSse ? { transport: 'sse' } : {}),
         });
         stream.result().then(release, release);
         return stream;
