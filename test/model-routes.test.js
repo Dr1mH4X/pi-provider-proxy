@@ -67,6 +67,24 @@ test('invalidating a resolved env route closes the idle pool and a new stream fa
   assert.throws(() => call(model, () => assert.fail('delegate called')), /Proxy variable unavailable/);
 });
 
+test('shutdown disposal closes a pending model stream transport', { timeout: 8000 }, async t => {
+  const dst = await endpoint(t, 'routed');
+  const routes = createModelRoutes(() => dst.route);
+  const started = Promise.withResolvers();
+  const hold = Promise.withResolvers();
+  const call = routes.wrap('provider', run);
+  const stream = call(model, async ({ fetch }) => {
+    assert.equal(await get(fetch), 'routed');
+    started.resolve();
+    return hold.promise;
+  });
+  await started.promise;
+  const closed = Promise.all(dst.sockets.values());
+  routes.dispose();
+  await closed;
+  hold.resolve();
+  await stream.result();
+});
 test('model route keeps Codex auto transport when the session follows the model route', { timeout: 8000 }, async t => {
   const dst = await endpoint(t, 'routed');
   const routes = createModelRoutes(() => dst.route, () => true);

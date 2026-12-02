@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,6 +55,27 @@ test('Pi blocks changed built-in and custom protocols and still routes a healthy
       await ctx.modelRegistry.refresh({allowNetwork:false});
     });`);
   await assert.rejects(invoke('local/previous', ['-e', refreshExtension]), error => error.code === 1);
+  assert.equal(staleHits, 0);
+  assert.equal(proxy.requests.length, 1);
+
+  // Direct registry calls after refresh must use the same fail-closed guard.
+  await writeFile(join(dir, 'models.json'), JSON.stringify(initial));
+  const directReport = join(dir, 'direct-report.json');
+  const directExtension = join(dir, 'direct-refresh.mjs');
+  await writeFile(directExtension, `import {writeFileSync} from 'node:fs';
+    export default pi => pi.on('session_start', async (_event, ctx) => {
+      const result = {};
+      try {
+        writeFileSync(${JSON.stringify(join(dir, 'models.json'))}, ${JSON.stringify(JSON.stringify({ providers: { local: changed, healthy } }))});
+        await ctx.modelRegistry.refresh({allowNetwork:false});
+        const model = ctx.modelRegistry.find('local', 'previous');
+        const stream = ctx.modelRegistry.streamSimple(model, {messages:[{role:'user', content:'hello', timestamp:Date.now()}]}, {maxRetries:0});
+        result.reply = (await stream.result()).stopReason;
+      } catch (error) { result.error = error.message; }
+      writeFileSync(${JSON.stringify(directReport)}, JSON.stringify(result));
+    });`);
+  await assert.rejects(invoke('local/previous', ['-e', directExtension]), error => error.code === 1);
+  assert.match(JSON.parse(await readFile(directReport, 'utf8')).error, /协议|protocol/i);
   assert.equal(staleHits, 0);
   assert.equal(proxy.requests.length, 1);
 });

@@ -96,7 +96,7 @@ test('every service code has a specific translation and unknown exceptions never
   }
 });
 
-test('uses device language throughout, shows selected provider, Codex SSE and current route', async () => {
+test('uses device language throughout, shows selected provider, Codex transport and current route', async () => {
   const result = await run(['选择服务商', /^anthropic /, '更改服务商路由', /^直连/], { lang: 'zh' });
   assert.match(result.description, /服务商/);
   assert.match(result.dialogs[0][0], /openai-codex.*当前模型.*继承/s);

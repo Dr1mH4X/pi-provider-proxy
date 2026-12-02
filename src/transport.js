@@ -68,6 +68,35 @@ export async function openSocks(options, signal) {
   }
 }
 
+function directConnector() {
+  const tlsConnect = buildConnector({ rejectUnauthorized: true });
+  return (options, callback) => {
+    (async () => {
+      const signal = options.signal;
+      signal?.throwIfAborted();
+      const socket = openTcp({
+        host: options.hostname, port: Number(options.port || (options.protocol === 'https:' ? 443 : 80)),
+        localAddress: options.localAddress,
+      });
+      const abort = signal && addAbortListener(signal, () => socket.destroy());
+      try {
+        await once(socket, 'connect', { signal });
+        socket.setNoDelay(true);
+        if (options.protocol !== 'https:') return socket;
+        return await new Promise((resolve, reject) => {
+          tlsConnect({ ...options, httpSocket: socket }, (error, secured) => error ? reject(error) : resolve(secured));
+        });
+      } catch (error) {
+        socket.destroy();
+        signal?.throwIfAborted();
+        throw error;
+      } finally {
+        abort?.[Symbol.dispose]();
+      }
+    })().then(socket => callback(null, socket), callback);
+  };
+}
+
 function socksConnector(url) {
   const proxy = {
     type: 5,
@@ -78,21 +107,24 @@ function socksConnector(url) {
   };
   const tlsConnect = buildConnector({ rejectUnauthorized: true });
 
-  async function tunnel({ hostname, port, protocol }) {
+  async function tunnel({ hostname, port, protocol }, signal) {
     let host = hostname;
     if (url.protocol === 'socks5:' && !isIP(host)) host = (await lookup(host)).address;
     if (Buffer.byteLength(host) > 255) throw new Error('SOCKS destination name is too long.');
     const secured = protocol === 'https:';
-    const options = {
-      command: 'connect', proxy, destination: { host, port: Number(port || (secured ? 443 : 80)) },
-      timeout: SOCKS_HANDSHAKE_TIMEOUT_MS, set_tcp_nodelay: true,
-    };
-    try { return (await SocksClient.createConnection(options)).socket; }
-    catch (error) { throw socksFailure(error); }
+    try {
+      return await openSocks({
+        command: 'connect', proxy, destination: { host, port: Number(port || (secured ? 443 : 80)) },
+        timeout: SOCKS_HANDSHAKE_TIMEOUT_MS, set_tcp_nodelay: true,
+      }, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw socksFailure(error);
+    }
   }
 
   async function connectOnce(options) {
-    const socket = await tunnel(options);
+    const socket = await tunnel(options, options.signal);
     if (options.protocol !== 'https:') return socket;
     try {
       // Use the original hostname for SNI and certificate checks after local DNS resolution.
@@ -112,12 +144,13 @@ export function createRouteDispatcher(route, retrySocksTimeout = false, modelPoo
     const key = new URL(origin).origin;
     const Dispatcher = options.connections === 1 ? Client : Pool;
     const connect = retryConnector(options.connect, {
-      active: () => !dispatcher.destroyed && demand.waiting(key), retrySocksTimeout,
+      active: () => !dispatcher.destroyed && demand.waiting(key),
+      signal: () => demand.signal(key), retrySocksTimeout,
     });
     return new Dispatcher(origin, { ...options, connect });
   }
   if (route === 'direct') {
-    dispatcher = new Agent({ ...poolOptions, factory, connect: buildConnector({ rejectUnauthorized: true }) });
+    dispatcher = new Agent({ ...poolOptions, factory, connect: directConnector() });
     return demand.attach(dispatcher);
   }
   const url = new URL(validateProxyUrl(route));

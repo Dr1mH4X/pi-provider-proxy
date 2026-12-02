@@ -13,6 +13,15 @@ export function terminalConnectError(error) {
 export function createConnectionDemand() {
   const origins = new Map();
 
+  function state(origin) {
+    let value = origins.get(origin);
+    if (!value || value.controller.signal.aborted) {
+      value = { count: 0, controller: new AbortController() };
+      origins.set(origin, value);
+    }
+    return value;
+  }
+
   function attach(dispatcher) {
     const dispatch = dispatcher.dispatch.bind(dispatcher);
     dispatcher.dispatch = (options, incoming) => {
@@ -21,20 +30,20 @@ export function createConnectionDemand() {
         return dispatch(options, incoming);
       }
       const origin = new URL(options.origin).origin;
-      origins.set(origin, (origins.get(origin) ?? 0) + 1);
+      const entry = state(origin);
+      entry.count++;
       let pending = true;
       let cancelled;
       let abortRequest;
       function release() {
         if (!pending) return;
         pending = false;
-        const remaining = origins.get(origin) - 1;
-        if (remaining) origins.set(origin, remaining);
-        else origins.delete(origin);
+        entry.count--;
+        if (entry.count === 0) entry.controller.abort();
+        if (origins.get(origin) === entry && entry.count === 0) origins.delete(origin);
       }
       const wrapped = {
         onConnect(abort) {
-          release();
           abortRequest = abort;
           // Fail this unwritten request without closing a socket another request can use.
           if (cancelled) throw cancelled;
@@ -77,5 +86,9 @@ export function createConnectionDemand() {
     return dispatcher;
   }
 
-  return { attach, waiting: origin => origins.has(origin) };
+  return {
+    attach,
+    waiting: origin => origins.get(origin)?.count > 0,
+    signal: origin => state(origin).controller.signal,
+  };
 }

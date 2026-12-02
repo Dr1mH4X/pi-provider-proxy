@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { validateProxyUrl } from './transport.js';
 import { localizeError } from './i18n.js';
 
@@ -13,6 +13,7 @@ function isRecord(value) {
 }
 
 const envReference = /^\$([A-Za-z_][A-Za-z0-9_]*)$/;
+const staleLockMs = 5 * 60 * 1000;
 function proxyUrl(value) {
   try { return validateProxyUrl(value); } catch { throw problem('INVALID_URL'); }
 }
@@ -72,6 +73,57 @@ function migrateLegacyNames(config) {
   return config;
 }
 
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code === 'EPERM'; }
+}
+
+function acquireLock(file) {
+  const lock = `${file}.lock`;
+  const owner = join(lock, 'owner');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      mkdirSync(lock, { mode: 0o700 });
+      writeFileSync(owner, JSON.stringify({ pid: process.pid, token: randomUUID() }), { mode: 0o600, flag: 'wx' });
+      return { lock, owner };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      try {
+        const stat = statSync(lock);
+        if (!stat.isDirectory()) {
+          // Recover the pre-directory lock format only after it is old enough.
+          if (Date.now() - stat.mtimeMs <= staleLockMs) throw error;
+          rmSync(lock, { force: true });
+          continue;
+        }
+        let stale = false;
+        try {
+          const data = JSON.parse(readFileSync(owner, 'utf8'));
+          stale = !processAlive(data.pid);
+        } catch {
+          stale = Date.now() - stat.mtimeMs > staleLockMs;
+        }
+        if (!stale) throw error;
+        // rmdir only succeeds if no other writer has acquired the directory
+        // and created its owner file in the meantime.
+        rmSync(owner, { force: true });
+        rmdirSync(lock);
+      } catch (staleError) {
+        if (staleError.code === 'EEXIST') throw staleError;
+        throw error;
+      }
+    }
+  }
+  throw new Error('Could not acquire proxy settings lock.');
+}
+
+function releaseLock(lease) {
+  rmSync(lease.owner, { force: true });
+  try { rmdirSync(lease.lock); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
 function readText(file) {
   try { return readFileSync(file, 'utf8'); }
   catch (error) { if (error.code === 'ENOENT') return null; throw problem('CONFIG_IO'); }
@@ -97,12 +149,11 @@ export function openConfig(file, isSupported) {
       const config = validateConfig(next, id => isSupported(id) ||
         (Object.hasOwn(current.bindings, id) && next.bindings[id] === current.bindings[id]));
       const text = JSON.stringify(config, null, 2) + '\n';
-      const lock = `${file}.lock`;
       const tmp = `${file}.${randomUUID()}.tmp`;
-      let descriptor;
+      let lease;
       try {
         mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-        descriptor = openSync(lock, 'wx', 0o600);
+        lease = acquireLock(file);
         if (readText(file) !== disk) throw problem('CONFIG_CHANGED');
         writeFileSync(tmp, text, { mode: 0o600, flag: 'wx' });
         renameSync(tmp, file);
@@ -112,11 +163,8 @@ export function openConfig(file, isSupported) {
         if (error.code === 'CONFIG_CHANGED' || error.code === 'EEXIST') throw problem('CONFIG_CHANGED');
         throw problem('CONFIG_IO');
       } finally {
-        if (descriptor !== undefined) {
-          closeSync(descriptor);
-          rmSync(lock, { force: true });
-          rmSync(tmp, { force: true });
-        }
+        if (lease) releaseLock(lease);
+        rmSync(tmp, { force: true });
       }
     },
   };

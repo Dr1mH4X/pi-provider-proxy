@@ -238,6 +238,26 @@ test('verify the TLS identity of the HTTPS proxy and the tunneled origin', deadl
   assert.equal(dst.requests.length, 3);
 });
 
+test('cancelling a model Fetch aborts a pending SOCKS handshake', deadline, async t => {
+  const proxy = net.createServer(() => { /* Hold the SOCKS greeting open. */ });
+  const port = await listen(t, proxy);
+  const via = transport(t, `socks5h://127.0.0.1:${port}`);
+  const controller = new AbortController();
+  const request = via.fetch('https://pending.invalid/', { signal: controller.signal });
+  setTimeout(() => controller.abort(), 30).unref();
+  await assert.rejects(request, error => error.name === 'AbortError' || error.cause?.name === 'AbortError');
+});
+
+test('cancelling a direct model Fetch closes a pending TLS handshake', deadline, async t => {
+  const server = net.createServer(() => { /* Accept TCP but never complete TLS. */ });
+  const port = await listen(t, server);
+  const via = transport(t, 'direct');
+  const controller = new AbortController();
+  const request = via.fetch(`https://127.0.0.1:${port}/`, { signal: controller.signal });
+  setTimeout(() => controller.abort(), 30).unref();
+  await assert.rejects(request, error => error.name === 'AbortError' || error.cause?.name === 'AbortError');
+});
+
 test('abort a streamed response through a SOCKS tunnel', deadline, async t => {
   let disconnect;
   const server = http.createServer((req, res) => {

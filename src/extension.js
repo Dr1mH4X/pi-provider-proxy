@@ -1,15 +1,17 @@
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { builtinProviders } from '@earendil-works/pi-ai/providers/all';
-import { getApiProvider } from '@earendil-works/pi-ai/compat';
 import { ExtensionRunner, getAgentDir } from '@earendil-works/pi-coding-agent';
 import { openConfig, problem } from './config.js';
+import { parseModelsJson } from './models-config.js';
 import { registerMenu } from './menu.js';
 import { wrapCodexAuth } from './oauth.js';
 import { createSessionNetwork } from './session-network.js';
 import { createSessionHttp } from './session-http.js';
 import { beforeModelListeners } from './model-events.js';
+import { installRegistryGuard } from './registry-guard.js';
 import { createModelRoutes, probeEndpoint } from './routing.js';
+import { restoreProviderRegistrations } from './provider-registration.js';
 
 const nativeIds = new Set(['openai-codex', 'anthropic', 'openai', 'deepseek', 'openrouter']);
 const compatibleApis = new Set(['openai-completions', 'openai-responses', 'anthropic-messages']);
@@ -20,7 +22,7 @@ const compatibleApis = new Set(['openai-completions', 'openai-responses', 'anthr
 function supportedCatalog(agentDir, builtins) {
   const entries = new Map(builtins.filter(p => nativeIds.has(p.id)).map(p => [p.id, { native: p }]));
   let modelsFile;
-  try { modelsFile = JSON.parse(readFileSync(join(agentDir, 'models.json'), 'utf8')); }
+  try { modelsFile = parseModelsJson(readFileSync(join(agentDir, 'models.json'), 'utf8')); }
   catch { return entries; } // Pi itself reports models.json errors.
   const builtinIds = new Set(builtins.map(p => p.id));
   for (const [id, definition] of Object.entries(modelsFile?.providers ?? {})) {
@@ -75,6 +77,21 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
   const sessionNetwork = createSessionNetwork();
   const sessionHttp = createSessionHttp();
   let activeProvider;
+  let currentContext;
+  let releaseRegistryGuard;
+  function guardRegistryRequest(model) {
+    if (!model || !registrations.has(model.provider) || blocked.has(model.provider)) return;
+    const entry = catalog.get(model.provider);
+    if (!entry) return;
+    const accepted = entry.native
+      ? new Set(entry.native.getModels().map(candidate => candidate.api))
+      : new Set([entry.api]);
+    if (accepted.has(model.api)) return;
+    const error = problem('STALE_BINDING');
+    block(model.provider, error);
+    throw error;
+  }
+
   function applySessionRoute() {
     let route;
     if (activeProvider && store?.read().followModel) {
@@ -87,6 +104,9 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
     sessionHttp.set(route);
   }
   function selectProvider(id, ctx) {
+    releaseRegistryGuard?.();
+    releaseRegistryGuard = installRegistryGuard(ctx.modelRegistry, guardRegistryRequest);
+    ensureRegistrations(ctx);
     activeProvider = id;
     checkLiveBindings(ctx);
     applySessionRoute();
@@ -99,32 +119,32 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
     modelRoutes.retire(id);
     blocked.add(id);
   }
-  function activate(id) {
-    if (registrations.has(id)) return;
-    const { native, api } = catalog.get(id);
+  function activate(id, ctx = currentContext) {
+    const existing = ctx?.modelRegistry.getRegisteredNativeProvider(id);
+    if (registrations.has(id) && registrations.get(id) === existing) return;
+    const { api } = catalog.get(id);
+    const base = ctx?.modelRegistry.getProvider(id) ?? builtins.find(p => p.id === id);
+    if (!base) throw problem('UNKNOWN_PROVIDER');
     const route = () => checked().route(id);
-    if (native) {
-      const provider = {
-        ...native,
-        auth: id === 'openai-codex' ? wrapCodexAuth(native.auth, route) : native.auth,
-        stream: modelRoutes.wrap(id, native.stream),
-        streamSimple: modelRoutes.wrap(id, native.streamSimple),
-      };
-      pi.registerProvider(provider);
-      registrations.set(id, provider);
-    } else {
-      // Omit the model list so Pi retains its models.json catalog and auth.
-      const streamSimple = modelRoutes.wrap(id, getApiProvider(api).streamSimple);
-      pi.registerProvider(id, { api, streamSimple });
-      registrations.set(id, streamSimple);
+    const provider = {
+      ...base,
+      ...(api ? { api } : {}),
+      auth: id === 'openai-codex' ? wrapCodexAuth(base.auth, route) : base.auth,
+      stream: modelRoutes.wrap(id, base.stream),
+      streamSimple: modelRoutes.wrap(id, base.streamSimple),
+    };
+    pi.registerProvider(provider);
+    registrations.set(id, provider);
+  }
+  function ensureRegistrations(ctx) {
+    currentContext = ctx;
+    for (const id of loadError ? catalog.keys() : Object.keys(store.read().bindings)) {
+      if (loadError || !catalog.has(id)) block(id, loadError ?? problem('STALE_BINDING'));
+      else activate(id, ctx);
     }
   }
-  for (const id of loadError ? catalog.keys() : Object.keys(store.read().bindings)) {
-    if (loadError || !catalog.has(id)) block(id, loadError ?? problem('STALE_BINDING'));
-    else activate(id);
-  }
-  // /model can refresh models.json without reloading extensions. Check Pi's
-  // effective chat models both on selection and before dispatching a new turn.
+  // Registrations are made after other extensions have initialized their providers.
+  // Compose over the effective provider so existing auth, models and stream behavior remain intact.
   function checkLiveBindings(ctx) {
     if (!registrations.size || !store) return;
     const bindings = store.read().bindings;
@@ -147,18 +167,17 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
     prepared.add(event);
   }
   function configureEarlyListener() {
-    if (store?.read().followModel) {
-      releaseEarlyListener ??= beforeModelListeners(HostRunner.prototype, commandHandler, prepareModel);
-    } else {
-      releaseEarlyListener?.();
-      releaseEarlyListener = undefined;
-    }
+    // Provider registration and request guards must precede every session_start
+    // listener, regardless of whether ambient networking follows the model.
+    releaseEarlyListener ??= beforeModelListeners(HostRunner.prototype, commandHandler, prepareModel);
   }
   pi.on('model_select', prepareModel);
   pi.on('before_agent_start', (_event, ctx) => selectProvider(ctx.model?.provider, ctx));
   pi.on('session_shutdown', (_event, ctx) => {
     releaseEarlyListener?.();
     releaseEarlyListener = undefined;
+    releaseRegistryGuard?.();
+    releaseRegistryGuard = undefined;
     activeProvider = undefined;
     modelRoutes.dispose();
     sessionNetwork.dispose();
@@ -167,9 +186,7 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
     // new extension instance may no longer register.
     const { modelRegistry } = ctx;
     for (const [id, registration] of registrations) {
-      const current = typeof registration === 'function'
-        ? modelRegistry.getRegisteredProviderConfig(id)?.streamSimple
-        : modelRegistry.getRegisteredNativeProvider(id);
+      const current = modelRegistry.getRegisteredNativeProvider(id);
       if (current === registration) pi.unregisterProvider(id);
     }
     registrations.clear();
@@ -182,16 +199,29 @@ export default function providerProxy(pi, HostRunner = ExtensionRunner) {
   const commandHandler = registerMenu(pi, {
     read: () => checked().read(),
     save: next => {
-      // Register before publishing. Until save succeeds, each wrapper still reads the old snapshot.
+      const previous = checked().read();
       for (const id of Object.keys(next.bindings)) {
         if (blocked.has(id)) {
-          if (next.bindings[id] !== checked().read().bindings[id]) throw problem('STALE_BINDING');
-        } else {
-          if (!catalog.has(id)) throw problem('UNKNOWN_PROVIDER');
-          activate(id);
+          if (next.bindings[id] !== previous.bindings[id]) throw problem('STALE_BINDING');
+        } else if (!catalog.has(id)) {
+          throw problem('UNKNOWN_PROVIDER');
         }
       }
-      checked().save(next);
+      const activated = [];
+      try {
+        checked().save(next);
+        for (const id of Object.keys(next.bindings)) {
+          if (registrations.has(id)) continue;
+          const previousProvider = currentContext?.modelRegistry.getRegisteredNativeProvider(id);
+          activate(id, currentContext);
+          activated.push({ id, previousProvider });
+        }
+      } catch (error) {
+        restoreProviderRegistrations(pi, activated);
+        for (const { id } of activated) registrations.delete(id);
+        try { checked().save(previous); } catch { /* Preserve the original failure. */ }
+        throw error;
+      }
       modelRoutes.refresh();
       for (const id of blocked) {
         if (Object.hasOwn(next.bindings, id)) continue;

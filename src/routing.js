@@ -64,7 +64,11 @@ export function createModelRoutes(resolveRoute, followsModelRoute = () => false)
     },
     dispose() {
       disposed = true;
-      for (const id of pools.keys()) retire(id);
+      for (const entry of pools.values()) {
+        entry.retired = true;
+        void entry.transport.close().catch(() => {});
+      }
+      pools.clear();
     },
   };
 }

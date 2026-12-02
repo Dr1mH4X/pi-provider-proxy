@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConfig, routeFor, validateConfig } from '../src/config.js';
@@ -59,6 +59,29 @@ test('old configuration stays provider-only; followModel is a strict opt-in', ()
   for (const invalid of ['false', 'true', 1, null]) {
     assert.throws(() => validateConfig({ ...settings, followModel: invalid }, supported), { code: 'CONFIG_INVALID' });
   }
+});
+
+test('removes a stale save lock and preserves an active lock conflict', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'pi-proxy-lock-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'provider-proxy.json');
+  await writeFile(file, JSON.stringify({ profiles: {}, bindings: {} }));
+  const stale = openConfig(file, supported);
+  await writeFile(`${file}.lock`, '');
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  await utimes(`${file}.lock`, old, old);
+  stale.save({ profiles: { office: 'http://office.invalid' }, bindings: {} });
+  assert.deepEqual(stale.read().profiles, { office: 'http://office.invalid' });
+
+  await writeFile(`${file}.lock`, '');
+  assert.throws(() => stale.save({ profiles: {}, bindings: {} }), { code: 'CONFIG_CHANGED' });
+  await rm(`${file}.lock`);
+  await mkdir(`${file}.lock`);
+  await writeFile(`${file}.lock/owner`, JSON.stringify({ pid: process.pid }));
+  assert.throws(() => stale.save({ profiles: {}, bindings: {} }), { code: 'CONFIG_CHANGED' });
+  await writeFile(`${file}.lock/owner`, JSON.stringify({ pid: 99999999 }));
+  stale.save({ profiles: {}, bindings: {} });
+  assert.deepEqual(stale.read().profiles, {});
 });
 
 test('credential and reference validation never echoes proxy secrets', () => {

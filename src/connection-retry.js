@@ -26,12 +26,13 @@ export async function retryConnection(connect, { signal, active = () => true, re
   }
 }
 
-export function retryConnector(connect, { active, retrySocksTimeout }) {
+export function retryConnector(connect, { active, retrySocksTimeout, signal }) {
   return (parameters, callback) => {
+    const currentSignal = typeof signal === 'function' ? signal() : signal;
     if (!active()) return callback(new errors.RequestAbortedError());
     retryConnection(() => new Promise((resolve, reject) => {
-      connect(parameters, (error, socket) => error ? reject(error) : resolve(socket));
-    }), { active, retrySocksTimeout, signal: parameters.signal }).then(socket => {
+      connect({ ...parameters, signal: currentSignal }, (error, socket) => error ? reject(error) : resolve(socket));
+    }), { active, retrySocksTimeout, signal: currentSignal }).then(socket => {
       if (active()) return callback(null, socket);
       socket.destroy();
       callback(new errors.RequestAbortedError());

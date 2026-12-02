@@ -163,7 +163,7 @@ export function registerMenu(pi, services, detect = deviceLanguage) {
           title += ` — ${blocked ? text.blockedRoute : route(text, config, provider)}`;
           entries.push(['bind', text.bind]);
           if (!blocked) {
-            if (provider === 'openai-codex') title += `\n${text.codex}`;
+            if (provider === 'openai-codex') title += `\n${config.followModel ? text.codexAuto : text.codexSse}`;
             entries.push(['test', text.test]);
           }
         }
