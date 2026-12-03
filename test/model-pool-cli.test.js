@@ -98,6 +98,61 @@ test('Pi registry streams reuse one SOCKS5H tunnel per provider on a shared prof
   assert.notEqual([...native][0], [...custom][0], 'providers on the same profile should have separate tunnels');
 });
 
+test('Pi Google registry streams reuse one SOCKS5H tunnel per provider on a shared profile', { timeout: 30000 }, async t => {
+  const hits = [];
+  const target = createServer(async (req, res) => {
+    const body = await json(req);
+    const prompt = body.contents.at(-1).parts[0].text;
+    hits.push({
+      method: req.method,
+      path: req.url,
+      apiKey: req.headers['x-goog-api-key'],
+      prompt,
+      socket: req.socket,
+    });
+    const chunk = {
+      candidates: [{
+        content: { role: 'model', parts: [{ text: `reply to ${prompt}` }] },
+        finishReason: 'STOP',
+        index: 0,
+      }],
+      usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+    };
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(`data: ${JSON.stringify(chunk)}\n\n`);
+  });
+  const socks = await socksProxy(t, await listen(t, target));
+  const baseUrl = 'http://model-pool.invalid/v1beta';
+  const providers = {
+    google: { baseUrl, apiKey: 'fixture' },
+    'gemini-custom': { baseUrl, apiKey: 'fixture', models: [{ id: 'custom-gemini', api: 'google-generative-ai' }] },
+  };
+  const order = ['google', 'google', 'gemini-custom', 'gemini-custom', 'google', 'google'];
+  const turns = order.map((provider, i) => ({
+    provider,
+    model: provider === 'google' ? 'gemini-3.8-flash' : 'custom-gemini',
+    method: i % 2 === 0 ? 'stream' : 'streamSimple',
+    prompt: `turn-${i + 1}`,
+  }));
+  await runRegistryTurns(t, { proxyPort: socks.port, providers, turns });
+  assert.deepEqual(hits.map(({ socket, ...request }) => request), turns.map(({ model, prompt }) => ({
+    method: 'POST',
+    path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+    apiKey: 'fixture',
+    prompt,
+  })));
+  assert.equal(socks.connections, 2, 'each Google provider should establish exactly one SOCKS connection');
+  assert.deepEqual(socks.requests.map(({ type, host, port }) => [type, host, port]), [
+    [3, 'model-pool.invalid', 80], [3, 'model-pool.invalid', 80],
+  ]);
+  const socketsFor = model => new Set(hits.filter(hit => hit.path.includes(`/models/${model}:`)).map(hit => hit.socket));
+  const native = socketsFor('gemini-3.8-flash');
+  const custom = socketsFor('custom-gemini');
+  assert.equal(native.size, 1, 'both native stream methods should reuse a tunnel across four turns');
+  assert.equal(custom.size, 1, 'the custom google-generative-ai provider should reuse its tunnel');
+  assert.notEqual([...native][0], [...custom][0], 'providers on the same profile should have separate tunnels');
+});
+
 test('Pi Codex streams use local DNS and reuse a SOCKS5 tunnel when response.completed precedes HTTP EOF', { timeout: 30000 }, async t => {
   const hits = [];
   const target = createServer(async (req, res) => {

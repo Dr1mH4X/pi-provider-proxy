@@ -13,8 +13,10 @@ import { installRegistryGuard } from './registry-guard.js';
 import { createModelRoutes, probeEndpoint } from './routing.js';
 import { restoreProviderRegistrations } from './provider-registration.js';
 
-const nativeIds = new Set(['openai-codex', 'anthropic', 'openai', 'deepseek', 'openrouter']);
-const compatibleApis = new Set(['openai-completions', 'openai-responses', 'anthropic-messages']);
+const nativeIds = new Set(['openai-codex', 'anthropic', 'openai', 'google', 'deepseek', 'openrouter']);
+const compatibleApis = new Set([
+  'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai',
+]);
 
 // Pi composes models.json over native providers. An API override can bypass a
 // native stream wrapper, so expose only IDs whose entire chat catalog uses a

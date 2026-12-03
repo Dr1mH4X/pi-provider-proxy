@@ -19,11 +19,21 @@ test('Pi CLI loads local package and streams through each provider’s own proxy
   t.after(() => rm(dir, {recursive:true, force:true}));
   const hits = [];
   const server = createServer((req, res) => {
-    hits.push({ path: req.url, authorization: req.headers.authorization });
+    hits.push({ path: req.url, authorization: req.headers.authorization, apiKey: req.headers['x-goog-api-key'] });
     res.writeHead(200, {'content-type':'text/event-stream'});
     if (req.url.includes('/codex/responses')) {
       const response = { id:'resp_offline', status:'completed', output:[], usage:{input_tokens:0, output_tokens:0, total_tokens:0} };
       res.end(`data: ${JSON.stringify({type:'response.completed', response})}\n\n`);
+    } else if (req.url.includes(':streamGenerateContent')) {
+      const chunk = {
+        candidates: [{
+          content: { role: 'model', parts: [{ text: 'offline gemini reply' }] },
+          finishReason: 'STOP',
+          index: 0,
+        }],
+        usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+      };
+      res.end(`data: ${JSON.stringify(chunk)}\n\n`);
     } else {
       const chunk = { id:'offline', object:'chat.completion.chunk', choices:[{index:0, delta:{role:'assistant', content:'offline reply'},finish_reason:'stop'}] };
       res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
@@ -34,10 +44,11 @@ test('Pi CLI loads local package and streams through each provider’s own proxy
   const http = await connectProxy(t, port);
   const models = { providers: {
     'openai-codex': {baseUrl:'http://codex.test.invalid/backend-api'},
+    google: {baseUrl:'http://google.test.invalid/v1beta', apiKey:'fixture'},
     ollama: {baseUrl:'http://ollama.test.invalid/v1', api:'openai-completions', apiKey:'fixture', models:[{id:'offline'}]},
   }};
   await writeFile(join(dir, 'models.json'), JSON.stringify(models));
-  await writeFile(join(dir, 'provider-proxy.json'), JSON.stringify({profiles: {s:`socks5h://fixture:local%40password@127.0.0.1:${socks.port}`, h:`http://127.0.0.1:${http.port}`}, bindings:{'openai-codex':'s', ollama:'h'}}));
+  await writeFile(join(dir, 'provider-proxy.json'), JSON.stringify({profiles: {s:`socks5h://fixture:local%40password@127.0.0.1:${socks.port}`, h:`http://127.0.0.1:${http.port}`}, bindings:{'openai-codex':'s', google:'h', ollama:'h'}}));
   await writeFile(join(dir, 'auth.json'), JSON.stringify({'openai-codex': {type:'oauth',access,refresh:'fixture',expires:Date.now()+3600000,accountId:'test-account'}}));
   const invoke = model => {
     const result = run(process.execPath, [cli, '--offline', '--no-extensions','-e',root,'--no-approve','--no-mcp','--no-tools','--no-session','--model',model,'-p','hello'], {
@@ -46,12 +57,20 @@ test('Pi CLI loads local package and streams through each provider’s own proxy
     result.child.stdin.end();
     return result;
   };
-  const [local, codex] = await Promise.all([invoke('ollama/offline'), invoke('openai-codex/gpt-5.4')]);
+  const [local, codex, google] = await Promise.all([
+    invoke('ollama/offline'),
+    invoke('openai-codex/gpt-5.4'),
+    invoke('google/gemini-3.8-flash'),
+  ]);
   assert.match(local.stdout, /offline reply/);
+  assert.match(google.stdout, /offline gemini reply/);
   assert.doesNotMatch(codex.stderr, /failed to load extension/i);
+  assert.doesNotMatch(google.stderr, /failed to load extension/i);
   assert.ok(http.requests.some(r => r.authority === 'ollama.test.invalid:80'));
+  assert.ok(http.requests.some(r => r.authority === 'google.test.invalid:80'));
   assert.ok(socks.requests.some(r => r.host === 'codex.test.invalid' && r.username === 'fixture' && r.password === 'local@password'));
   assert.ok(hits.some(r => r.path.endsWith('/codex/responses') && r.authorization === `Bearer ${access}`));
+  assert.ok(hits.some(r => r.path.includes('/v1beta/models/gemini-3.8-flash:streamGenerateContent') && r.apiKey === 'fixture'));
 
   // Force Pi itself to refresh a stored subscription, with a proxy that denies CONNECT.
   const refusingProxy = await connectProxy(t, port, { deny: true });

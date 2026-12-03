@@ -31,7 +31,7 @@ pi update npm:@zllf/pi-provider-proxy
 
 ## 支持范围
 
-- **模型对话**支持 `openai-codex`、`openai`、`anthropic`、`deepseek` 和 `openrouter`。`models.json` 自定义服务商可使用 `openai-completions`、`openai-responses` 或 `anthropic-messages`，同一服务商下的模型须使用同一种协议。
+- **模型对话**支持 `openai-codex`、`openai`、`anthropic`、`google`、`deepseek` 和 `openrouter`。`models.json` 自定义服务商可使用 `openai-completions`、`openai-responses`、`anthropic-messages` 或 `google-generative-ai`，同一服务商下的模型须使用同一种协议。
 - **ChatGPT 订阅**选择 `openai-codex`，即可复用 `/login` 的已有凭据。指定路由后，对话会优先使用 Codex WebSocket，并在需要时回退到 SSE。开启「Pi 网络跟随当前模型」后，WebSocket 和 SSE 都走当前 Provider 的代理。Pi 端登录换票和令牌续期也走该路由。浏览器授权页面使用浏览器的网络设置。
 - **Pi 网络跟随当前模型**覆盖会话中使用默认 `fetch`、Undici、WebSocket 和 Node `http` / `https` 客户端的请求。当前模型选择「继承」或关闭开关时，恢复 Pi 原有网络设置。回环地址沿用原有连接方式，适用于本地 Ollama 和 OAuth 回调。显式指定连接代理的客户端、独立进程（如 `git`、`npm`、`curl`）和系统浏览器使用各自的网络设置。
 
